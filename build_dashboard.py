@@ -126,6 +126,25 @@ svg{display:block;width:100%;height:auto;overflow:visible}
 
 <script>/*__CLOUD_SDK__*/</script>
 <script>
+/* 本机代理：浏览器直连云端时，带自定义认证头的请求会被跨域预检拦下。
+   通过 dashboard_server.py 打开时，把云请求改写成同源路径由本机转发。 */
+(function(){
+  if(location.protocol!=='http:'&&location.protocol!=='https:')return;
+  if(location.hostname!=='127.0.0.1'&&location.hostname!=='localhost')return;
+  if(location.port&&location.port!=='8765')return;   /* 其它本地静态预览不代发 */
+  var CLOUD='https://strength-workout-log.app.workbuddy.host';
+  var RELAY='https://www.workbuddy.cn';
+  var orig=window.fetch?window.fetch.bind(window):null;
+  if(!orig)return;
+  window.fetch=function(input,init){
+    var u=typeof input==='string'?input:(input&&input.url)?String(input.url):String(input||'');
+    if(u.indexOf(CLOUD)===0)u='/api'+u.slice(CLOUD.length);
+    else if(u.indexOf(RELAY)===0)u='/relay'+u.slice(RELAY.length);
+    return orig(u,init);
+  };
+})();
+</script>
+<script>
 (function(){
 'use strict';
 var CFG={
@@ -171,7 +190,7 @@ async function tick(){
     if(row.updated_at){var dt=new Date(row.updated_at);if(!isNaN(dt))el('updated').textContent='更新于 '+dt.toLocaleString('zh-CN',{hour12:false});}
   }catch(e){
     setConn('err','连接失败');
-    setErr('读取失败：'+(e&&e.message?e.message:e)+'。如果直接双击打开受限，请在文件所在文件夹运行 python -m http.server 8000 ，然后访问 http://localhost:8000/训练数据看板.html');
+    setErr('读取失败：'+(e&&e.message?e.message:e)+'。请运行同目录下的 dashboard_server.py，然后访问 http://127.0.0.1:8765/');
   }finally{busy=false;}
 }
 function showLogin(){el('login').classList.remove('hidden');el('dash').classList.add('hidden');el('logoutBtn').classList.add('hidden');el('updated').textContent='';}

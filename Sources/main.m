@@ -159,59 +159,100 @@ static NSString *TLMimeType(NSString *path) {
     NSDictionary *headers = [spec[@"headers"] isKindOfClass:[NSDictionary class]] ? spec[@"headers"] : @{};
     NSString *body = [spec[@"body"] isKindOfClass:[NSString class]] ? spec[@"body"] : @"";
 
+    /* 任何一段异常都必须走 finish 回传给网页，绝不能穿透到 WKUIDelegate
+       之外——Objective-C 未捕获异常会直接结束进程（表现为点按钮闪退）。 */
     void (^finish)(NSInteger, NSDictionary *, NSString *, NSString *) =
       ^(NSInteger status, NSDictionary *hdrs, NSString *text, NSString *err) {
-        NSMutableDictionary *payload = [NSMutableDictionary dictionary];
-        payload[@"id"] = reqId ?: @"";
-        payload[@"status"] = @(status);
-        payload[@"headers"] = hdrs ?: @{};
-        payload[@"body"] = text ?: @"";
-        if (err.length) payload[@"error"] = err;
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:NULL];
-        NSString *jsonStr = jsonData ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] : @"{}";
-        NSData *quoted = [NSJSONSerialization dataWithJSONObject:jsonStr options:0 error:NULL];
-        NSString *arg = quoted ? [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding] : @"\"{}\"";
-        NSString *js = [NSString stringWithFormat:@"window.__TL_HTTP_DONE__ && window.__TL_HTTP_DONE__(%@)", arg];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [webView evaluateJavaScript:js completionHandler:nil];
-        });
+        @try {
+            NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+            payload[@"id"] = reqId ?: @"";
+            payload[@"status"] = @(status);
+            payload[@"headers"] = hdrs ?: @{};
+            payload[@"body"] = text ?: @"";
+            if (err.length) payload[@"error"] = err;
+            NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:NULL];
+            NSString *jsonStr = jsonData ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] : @"{}";
+            /* 顶层 NSString 必须带 FragmentsAllowed，否则 iOS 上返回 nil，
+               回调参数退化成 "{}"，网页永远匹配不到 pending 请求而超时。 */
+            NSData *quoted = [NSJSONSerialization dataWithJSONObject:jsonStr
+                                                           options:NSJSONWritingFragmentsAllowed
+                                                             error:NULL];
+            NSString *arg = quoted ? [[NSString alloc] initWithData:quoted encoding:NSUTF8StringEncoding] : @"\"{}\"";
+            NSString *js = [NSString stringWithFormat:@"window.__TL_HTTP_DONE__ && window.__TL_HTTP_DONE__(%@)", arg];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @try {
+                    if (webView) [webView evaluateJavaScript:js completionHandler:nil];
+                } @catch (NSException *e) {
+                    NSLog(@"[HTTP] evaluateJavaScript exception: %@", e);
+                }
+            });
+        } @catch (NSException *e) {
+            NSLog(@"[HTTP] finish exception: %@", e);
+        }
     };
 
-    NSURL *url = [NSURL URLWithString:urlStr];
-    NSString *host = url.host.lowercaseString;
-    BOOL allowed = host && (
-        [host isEqualToString:@"strength-workout-log.app.workbuddy.host"] ||
-        [host hasSuffix:@".app.workbuddy.host"] ||
-        [host isEqualToString:@"www.workbuddy.cn"] ||
-        [host hasSuffix:@".workbuddy.cn"]
-    );
-    if (!allowed) { finish(0, @{}, @"", @"host not allowed"); return; }
+    @try {
+        NSURL *url = [NSURL URLWithString:urlStr];
+        NSString *host = url.host.lowercaseString;
+        BOOL allowed = host && (
+            [host isEqualToString:@"strength-workout-log.app.workbuddy.host"] ||
+            [host hasSuffix:@".app.workbuddy.host"] ||
+            [host isEqualToString:@"www.workbuddy.cn"] ||
+            [host hasSuffix:@".workbuddy.cn"]
+        );
+        if (!allowed) { finish(0, @{}, @"", @"host not allowed"); return; }
 
-    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
-                                                     cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                 timeoutInterval:25.0];
-    req.HTTPMethod = method;
-    for (NSString *key in headers) {
-        id val = headers[key];
-        if ([val isKindOfClass:[NSString class]]) [req setValue:val forHTTPHeaderField:key];
-    }
-    if (body.length && ![method isEqualToString:@"GET"] && ![method isEqualToString:@"HEAD"]) {
-        req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
-    }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                     timeoutInterval:25.0];
+        /* 只接受合法 HTTP 方法标记，避免出现 NSURLRequest 不认的 token */
+        if (![method isEqualToString:@"GET"]  && ![method isEqualToString:@"POST"] &&
+            ![method isEqualToString:@"PUT"]  && ![method isEqualToString:@"DELETE"] &&
+            ![method isEqualToString:@"PATCH"] && ![method isEqualToString:@"HEAD"]) method = @"GET";
+        req.HTTPMethod = method;
+        /* 头名 / 头值逐项清洗并单独兜底：SDK 若塞进换行或控制字符，
+           setValue:forHTTPHeaderField: 会抛 NSInvalidArgumentException 并闪退。 */
+        for (NSString *key in headers) {
+            id val = headers[key];
+            if (![key isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
+            NSMutableString *safeKey = [NSMutableString string];
+            for (NSInteger i = 0; i < key.length; i++) {
+                unichar ch = [key characterAtIndex:i];
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '-' || ch == '_')
+                    [safeKey appendFormat:@"%C", ch];
+            }
+            if (!safeKey.length) continue;
+            NSMutableString *safeVal = [NSMutableString string];
+            for (NSInteger i = 0; i < val.length; i++) {
+                unichar ch = [val characterAtIndex:i];
+                if (ch >= 32 && ch != 127) [safeVal appendFormat:@"%C", ch];
+            }
+            NSString *kV = [safeKey copy], *vV = [safeVal copy];
+            @try { [req setValue:vV forHTTPHeaderField:kV]; }
+            @catch (NSException *e) { NSLog(@"[HTTP] skip unsafe header %@: %@", kV, e.reason); }
+        }
+        if (body.length && ![method isEqualToString:@"GET"] && ![method isEqualToString:@"HEAD"]) {
+            req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+        }
 
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            if (error) { finish(0, @{}, @"", error.localizedDescription); return; }
-            NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
-            NSMutableDictionary *hdrs = [NSMutableDictionary dictionary];
-            [http.allHeaderFields enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
-                if ([key isKindOfClass:[NSString class]] && [obj isKindOfClass:[NSString class]]) hdrs[key] = obj;
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                if (error) { finish(0, @{}, @"", error.localizedDescription); return; }
+                NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+                NSMutableDictionary *hdrs = [NSMutableDictionary dictionary];
+                [http.allHeaderFields enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+                    if ([key isKindOfClass:[NSString class]] && [obj isKindOfClass:[NSString class]]) hdrs[key] = obj;
+                }];
+                NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+                if (!text && data) text = [data base64EncodedStringWithOptions:0];
+                finish(http ? http.statusCode : 0, hdrs, text ?: @"", nil);
             }];
-            NSString *text = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-            if (!text && data) text = [data base64EncodedStringWithOptions:0];
-            finish(http ? http.statusCode : 0, hdrs, text ?: @"", nil);
-        }];
-    [task resume];
+        [task resume];
+    } @catch (NSException *e) {
+        NSLog(@"[HTTP] request exception: %@", e);
+        finish(0, @{}, @"", [NSString stringWithFormat:@"原生网络桥异常：%@", e.reason ?: @"未知"]);
+    }
 }
 
 @end
@@ -502,11 +543,20 @@ completionHandler:(void (^)(NSString * _Nullable))completionHandler {
     /* 云同步网络请求：原生 NSURLSession 发出，绕开 WKWebView 在自定义 scheme 下
        跨域预检失败的问题。立即回 1 表示受理，异步结果经 __TL_HTTP_DONE__ 回调。 */
     if ([op isEqualToString:@"http"]) {
-        NSData *specData = [v dataUsingEncoding:NSUTF8StringEncoding];
-        NSDictionary *spec = specData ? [NSJSONSerialization JSONObjectWithData:specData options:0 error:NULL] : nil;
-        if (![spec isKindOfClass:[NSDictionary class]]) { completionHandler(@"0"); return; }
-        [[TLHttpBridge shared] request:spec webView:webView];
-        completionHandler(@"1");
+        /* 双层兜底：request 内部若仍有未预期异常，也必须回一个值，
+           否则 JS 的 window.prompt 永远不返回，页面直接卡死。 */
+        NSString *ack = @"0";
+        @try {
+            NSData *specData = [v dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *spec = specData ? [NSJSONSerialization JSONObjectWithData:specData options:0 error:NULL] : nil;
+            if ([spec isKindOfClass:[NSDictionary class]]) {
+                [[TLHttpBridge shared] request:spec webView:webView];
+                ack = @"1";
+            }
+        } @catch (NSException *e) {
+            NSLog(@"[HTTP] bridge op exception: %@", e);
+        }
+        completionHandler(ack);
         return;
     }
     /* 其余存储 op 交给 TLStorage */
@@ -587,8 +637,24 @@ runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters
 }
 @end
 
+/* 兜底：任何未捕获的 Objective-C 异常都写进 Documents/crash.log，
+   便于从文件共享取出定位闪退原因（不影响正常流程）。 */
+static void TLUncaughtExceptionHandler(NSException *exception) {
+    @try {
+        NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        NSString *path = [dir stringByAppendingPathComponent:@"crash.log"];
+        NSString *line = [NSString stringWithFormat:@"%@ | %@ | %@\n%@\n",
+                          [NSDate date], exception.name, exception.reason,
+                          [exception.callStackSymbols componentsJoinedByString:@"\n"]];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+        else { [line writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:NULL]; }
+    } @catch (NSException *ignored) {}
+}
+
 int main(int argc, char *argv[]) {
     @autoreleasepool {
+        NSSetUncaughtExceptionHandler(&TLUncaughtExceptionHandler);
         return UIApplicationMain(argc, argv, nil, NSStringFromClass([TLAppDelegate class]));
     }
 }
