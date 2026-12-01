@@ -190,12 +190,33 @@
     ok(q('#timer').classList.contains('hidden'), '超级组中途不启动休息');
     ok(has('超级组'), '给出「去做配对动作」的提示');
 
+    /* 常驻接力横幅：替代旧版一闪而过的小 toast */
+    var relay = q('#ssRelay');
+    ok(relay && !relay.classList.contains('hidden'), '接力横幅完成 A 组后立即显示');
+    var bName = (findEx(b) || {}).name || b;
+    ok(relay && relay.textContent.indexOf(bName) >= 0, '接力横幅点名配对动作 ' + bName);
+    ok(relay && relay.textContent.indexOf('别休息') >= 0, '接力横幅强调「别休息」');
+    ok(relay && relay.textContent.indexOf('去做') >= 0, '接力横幅给出「去做」指引');
+    var jump = relay && q('[data-act="ss-relay-jump"]', relay);
+    ok(jump && jump.dataset.ex === b, '接力横幅「去做」按钮指向配对动作');
+    ok(relay && qa('[data-act="ss-relay-dismiss"]', relay).length >= 1, '接力横幅可手动关闭');
+    /* 不是定时消失的 toast：重渲染若干次仍常驻 */
+    render(); render();
+    ok(!q('#ssRelay').classList.contains('hidden'), '接力横幅常驻，不随重渲染消失');
+    /* 手动关闭后同一轮不再弹，但配对完成后下一轮会重新武装 */
+    cs('#ssRelay [data-act="ss-relay-dismiss"]', '关闭接力横幅');
+    ok(q('#ssRelay').classList.contains('hidden'), '点「知道了」后横幅隐藏');
+    render();
+    ok(q('#ssRelay').classList.contains('hidden'), '同一轮重渲染不再弹出');
+    ui.ssRelayDismiss = '';   // 模拟下一轮重新武装
+
     /* 做完 B 同轮：此时才休息 */
     ui.lastCompleteAt = 0;
     inp('.card[data-ex="' + b + '"] .setrow[data-set="2"] input.w', 30);
     inp('.card[data-ex="' + b + '"] .setrow[data-set="2"] input.r', 15);
     cs('.card[data-ex="' + b + '"] .setrow[data-set="2"] [data-act="done"]', '完成超级组 B1');
     ok(!q('#timer').classList.contains('hidden'), '成对完成后启动休息');
+    ok(q('#ssRelay').classList.contains('hidden'), '成对完成后接力横幅自动消失');
     cs('[data-act="skip-timer"]', '清掉计时');
     cs('.card[data-ex="' + a + '"] [data-act="superset-open"]', '重新打开配对弹层');
     cs('#modal [data-act="superset-clear"]', '解除配对');
@@ -811,6 +832,75 @@
     cs('#app [data-act="settype"][data-type="auto"]', '恢复自动');
     ok(!state.typeOverride['2026-11-20'], '覆盖已清除');
     eq(qa('#app .card[data-ex]').length, before, '恢复原来的动作数');
+
+    /* 32b · 过去的日期也能改训练类型（只读预览只拦打卡，不拦计划） */
+    state = blank(); applyMode('ppl'); save();
+    ui.today = '2026-11-20'; ui.day = 'wed'; ui.offDay = false; ui.tab = 'today';
+    ui.reviewDate = ''; blockCache = {}; syncOffDay(); render();
+    ok(isOffDayView(), '切到本周周三进入只读预览');
+    eq(q('.typeswitch .ts-label').textContent, '周三练', '类型切换标签显示周三，不再写「今天练」');
+    ok(txt().indexOf('可以改这一天的训练类型') >= 0, '只读提示说明可以改类型');
+    ok(!!q('.offday-quick [data-act="settype"][data-type="rest"]'), '只读卡有一键改休息按钮');
+    cs('.offday-quick [data-act="settype"][data-type="rest"]', '一键把过去周三改成休息日');
+    eq(state.typeOverride['2026-11-18'], 'rest', '覆盖写到周三真实日期 11/18');
+    ok(planForWeekday('wed').rest, '周三计划已变为休息');
+    ok(q('#app .daytab[data-day="wed"]').textContent.indexOf('休') >= 0, '日期栏周三显示「休」');
+    ok(q('#app .daytab[data-day="wed"] span').textContent.indexOf('✎') >= 0, '手动调整用铅笔符号标记');
+    ok(q('#app .daytab[data-day="wed"] span').textContent.indexOf('手') < 0, '不再显示易误读的「· 手」');
+    ok(!!q('.daytabs-legend') && txt().indexOf('手动调整') >= 0, '有特殊性标记时显示图例');
+    ok((q('#app .daytab[data-day="wed"]').getAttribute('title') || '').indexOf('手动设为') >= 0, '日期栏有具体的手动类型说明');
+    ok(!!q('.offday-quick [data-act="settype"][data-type="auto"]'), '改完后出现恢复周计划按钮');
+    cs('.offday-quick [data-act="settype"][data-type="auto"]', '周三恢复自动');
+    ok(!state.typeOverride['2026-11-18'], '过去的覆盖可清除');
+
+    /* 32c · 复现用户场景：跳过周三 + 周五手动设上肢，改成周三休息应解开顺延链 */
+    state.skips = { '2026-11-18': true };
+    state.typeOverride = { '2026-11-20': 'fri' };
+    blockCache = {}; render();
+    ok(q('#app .daytab[data-day="sat"]').textContent.indexOf('上') >= 0, '跳过顺延使周六变成上肢日');
+    ok(has('周三（11月18日）已标记跳过'), '跳过卡片的星期与日期对应');
+    cs('#app [data-act="settype"][data-type="rest"]', '把周三从跳过改成休息');
+    ok(!state.skips['2026-11-18'], '改类型会清掉当天跳过标记');
+    ok(q('#app .daytab[data-day="thu"]').textContent.indexOf('休') >= 0, '顺延解除，周四恢复休息');
+    ok(q('#app .daytab[data-day="sat"]').textContent.indexOf('下') >= 0, '周六恢复下肢日');
+
+    /* 32d · 只读预览仍然拦打卡：改计划不能变成把组写进今天 */
+    ui.day = 'tue'; blockCache = {}; syncOffDay(); render();
+    var recN = state.records.length;
+    var row0 = q('#app .setrow');
+    if (row0) {
+      row0.querySelector('.w').value = '40';
+      row0.querySelector('.r').value = '10';
+      click(row0.querySelector('[data-act="done"]'));
+      eq(state.records.length, recN, '只读预览下点完成不写入记录');
+      ok(txt().indexOf('回到今天') >= 0, '打卡被拦并提示回到今天');
+    } else ok(false, '只读预览下有组行可测');
+    ui.day = 'fri'; ui.offDay = false; blockCache = {}; render();
+
+    /* 32e · 已训练日不能被上游顺延改动带跑（用户场景：周三跳过→周四顺延练腿→周三改休） */
+    state = blank(); applyMode('ppl'); save();
+    state.skips = { '2026-11-18': true }; state.typeOverride = { '2026-11-20': 'fri' };
+    for (var ti = 0; ti < 15; ti++) seed('2026-11-19', 'wed-1', 60, 8);
+    ui.today = '2026-11-20'; ui.day = 'wed'; ui.offDay = false; ui.tab = 'today';
+    ui.reviewDate = ''; blockCache = {}; syncOffDay(); render();
+    ok(planForWeekday('thu').effKey === 'wed', '跳过周三后周四顺延为腿日');
+    cs('.offday-quick [data-act="settype"][data-type="rest"]', '把周三从跳过改成休息');
+    eq(state.typeOverride['2026-11-19'], 'wed', '已练 15 组的周四被冻结为腿日');
+    ok(planForWeekday('thu').effKey === 'wed', '周四计划仍是腿，未被带回休息');
+    ok(planForWeekday('sat').effKey === 'sat', '未练的周六正常回到原计划下肢日');
+    ok(txt().indexOf('已保留 1 个已训练日') >= 0, '冻结给出明确提示');
+
+    /* 32f · 已损坏状态（周四有腿记录却显示休息）给一键修复入口 */
+    state = blank(); applyMode('ppl'); save();
+    state.typeOverride = { '2026-11-18': 'rest', '2026-11-20': 'fri' };
+    for (var tj = 0; tj < 15; tj++) seed('2026-11-19', 'wed-1', 60, 8);
+    ui.today = '2026-11-20'; ui.day = 'fri'; ui.offDay = false; blockCache = {}; render();
+    ok(!!q('.dayfix'), '计划与记录不符时出现醒目修复条');
+    ok(txt().indexOf('记了 15 组') >= 0 && txt().indexOf('计划却是') >= 0, '修复条说清记录与计划的矛盾');
+    cs('.dayfix [data-act="fix-trained-day"]', '一键按记录修正');
+    eq(state.typeOverride['2026-11-19'], 'wed', '修正后周四锁定为腿日');
+    ok(!q('.dayfix'), '修正后矛盾提示消失');
+    ok(q('#app .daytab[data-day="thu"]').textContent.indexOf('腿') >= 0, '日期栏周四恢复腿');
   });
 
   /* ============ 33 一键填入建议重量 ============ */

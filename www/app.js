@@ -450,6 +450,46 @@ var CLOUD_PUBLIC_CONFIG = {
   oauthRelayBaseUrl: 'https://www.workbuddy.cn/v2/as/genie-baas/oauth',
   publishableKey: 'wbpk_p8G6wWsZv2ix71l9460dP0_W0gu32Ff4W9kPKXDXxe9478gFUl8gSjA',
 };
+/* iOS 原生网络桥：WKWebView 在自定义 scheme 下发带认证头的请求会先做跨域预检，
+   预检在本地页面必然失败，云同步因此永远拿不到响应。云 SDK 允许注入 fetch，
+   这里把请求交给原生 NSURLSession 绕开浏览器 CORS；普通浏览器仍走默认 fetch。 */
+function nativeFetchAvailable() {
+  return typeof window !== 'undefined' && window.__TL_NATIVE__ &&
+    typeof window.__TL_NATIVE__.httpRequest === 'function';
+}
+function nativeFetch(input, init) {
+  init = init || {};
+  var url = typeof input === 'string' ? input : (input && input.url) ? String(input.url) : String(input || '');
+  var method = String(init.method || (input && input.method) || 'GET').toUpperCase();
+  var headers = {};
+  try {
+    var h = init.headers || (input && input.headers);
+    if (h && typeof h.forEach === 'function') h.forEach(function (v, k) { headers[String(k)] = String(v); });
+    else if (h && typeof h === 'object') Object.keys(h).forEach(function (k) { headers[String(k)] = String(h[k]); });
+  } catch (e) {}
+  var body = init.body != null ? init.body : '';
+  if (body && typeof body !== 'string') {
+    try { body = JSON.stringify(body); } catch (e) { body = String(body); }
+  }
+  return window.__TL_NATIVE__.httpRequest(url, method, headers, body).then(function (r) {
+    var raw = r.body || '', hs = r.headers || {};
+    var getHdr = function (name) {
+      var want = String(name || '').toLowerCase(), keys = Object.keys(hs), i;
+      for (i = 0; i < keys.length; i++) if (keys[i].toLowerCase() === want) return hs[keys[i]];
+      return null;
+    };
+    return {
+      ok: Number(r.status) >= 200 && Number(r.status) < 300,
+      status: Number(r.status) || 0,
+      statusText: '',
+      url: url,
+      headers: { get: getHdr, has: function (n) { return getHdr(n) !== null; } },
+      text: function () { return Promise.resolve(raw); },
+      json: function () { return Promise.resolve(JSON.parse(raw)); },
+      clone: function () { return this; }
+    };
+  });
+}
 function cloudAvailable() {
   return typeof window !== 'undefined' && !!window.WorkBuddyCloud &&
     typeof window.WorkBuddyCloud.createWorkBuddyCloud === 'function';
@@ -458,11 +498,14 @@ function getCloud() {
   if (cloudClient) return cloudClient;
   if (!cloudAvailable()) return null;
   try {
-    cloudClient = window.WorkBuddyCloud.createWorkBuddyCloud({
+    var cfg = {
       endpoint: CLOUD_PUBLIC_CONFIG.endpoint,
       oauthRelayBaseUrl: CLOUD_PUBLIC_CONFIG.oauthRelayBaseUrl,
       publishableKey: CLOUD_PUBLIC_CONFIG.publishableKey,
-    });
+    };
+    /* 原生桥可用时把网络层换成 NSURLSession，避免浏览器跨域预检失败。 */
+    if (nativeFetchAvailable()) cfg.fetch = nativeFetch;
+    cloudClient = window.WorkBuddyCloud.createWorkBuddyCloud(cfg);
   } catch (e) { cloudClient = null; }
   return cloudClient;
 }
@@ -601,15 +644,54 @@ function planForDate(dateStr) {
   }
   return { date: dateStr, weekdayKey: weekdayKey, w: w, skipped: skipped, effKey: effDay.key, effDay: effDay, rest: effDay.rest, override: override || null, isOverride: !!override };
 }
+/* v48 · 顺延链改动前的「已训练日冻结」。
+   跳过 / 改类型只是对未来的预测；某天真记了力量组，就成了事实，
+   不能再被上游的一次点击重新安排（典型：周三跳过→周四顺延成腿日并练了，
+   后来把周三改成休→顺延链解开→周四退回休息，与 15 组腿记录矛盾）。
+   做法：改动前记下每天的有效类型，改动后对「有力量记录 + 原本是训练日 +
+   没有手动覆盖 + 类型变了」的下游日期写入 typeOverride 钉住。目标日本身不算，
+   因为用户点它就是要改它。 */
+function freezeTrainedDaysInCascade(targetWeekdayKey) {
+  const target = weekdayKeyOf(targetWeekdayKey);
+  const dates = weekDates();
+  const before = {};
+  WEEK_ORDER.forEach(function (k) {
+    const pp = planForWeekday(k);
+    before[k] = { ds: pp.w >= 0 ? todayStr(dates[pp.w]) : '', key: pp.effKey, rest: pp.rest };
+  });
+  return function apply() {
+    const frozen = [];
+    WEEK_ORDER.forEach(function (k) {
+      if (k === target) return;
+      const b = before[k];
+      if (!b.ds || b.rest || (state.typeOverride && state.typeOverride[b.ds])) return;
+      const hasRec = (state.records || []).some(function (r) { return r.date === b.ds; });
+      if (!hasRec) return;
+      const pp = planForWeekday(k);
+      if (pp.effKey === b.key) return;
+      state.typeOverride = state.typeOverride || {};
+      state.typeOverride[b.ds] = b.key;
+      frozen.push(b.ds);
+    });
+    return frozen;
+  };
+}
+function notifyFrozen(frozen) {
+  if (!frozen.length) return;
+  toast('已保留 ' + frozen.length + ' 个已训练日的原安排，未随顺延改变');
+}
+
 function toggleSkip(weekdayKey, on) {
   weekdayKey = weekdayKeyOf(weekdayKey);
   const w = WEEK_ORDER.indexOf(weekdayKey);
   if (w < 0) return;
+  const freeze = freezeTrainedDaysInCascade(weekdayKey);
   const ds = todayStr(weekDates()[w]);
   state.skips = state.skips || {};
   if (on) { state.skips[ds] = true; if (state.typeOverride) delete state.typeOverride[ds]; }
   else delete state.skips[ds];
-  save(); render();
+  const frozen = freeze();
+  save(); render(); notifyFrozen(frozen);
 }
 /* 一键切换「今天练什么」：把某天强制设为某个训练模板（推/拉/腿/上/下）、
    设为休息（rest）或恢复按周计划自动（auto）。按真实日期存储，跨周自动复位；
@@ -618,12 +700,48 @@ function toggleType(weekdayKey, type) {
   weekdayKey = weekdayKeyOf(weekdayKey);
   const w = WEEK_ORDER.indexOf(weekdayKey);
   if (w < 0) return;
+  const freeze = freezeTrainedDaysInCascade(weekdayKey);
   const ds = todayStr(weekDates()[w]);
   state.typeOverride = state.typeOverride || {};
   if (type === 'auto') delete state.typeOverride[ds];
   else state.typeOverride[ds] = type;
   if (state.skips) delete state.skips[ds];
-  save(); render();
+  const frozen = freeze();
+  save(); render(); notifyFrozen(frozen);
+}
+
+/* v48 · 已损坏状态的修复入口：某天有力量记录、计划却显示休息 / 与记录不符时，
+   在日期栏下面给一条醒目提示，一键把那天按记录实际练的动作模板锁回训练日。
+   只对「无手动覆盖、且能按 exKey 识别出训练模板」的日子提示，不擅自改历史记录。 */
+function trainedDayMismatches() {
+  const dates = weekDates();
+  const out = [];
+  WEEK_ORDER.forEach(function (k, w) {
+    const pp = planForWeekday(k);
+    const ds = todayStr(dates[w]);
+    if (state.typeOverride && state.typeOverride[ds]) return;   // 用户手动设过，尊重
+    const recs = (state.records || []).filter(function (r) { return r.date === ds; });
+    if (!recs.length) return;
+    const votes = {};
+    recs.forEach(function (r) {
+      const key = String(r.exKey || '').split('-')[0];
+      if (DAYS.some(function (d) { return d.key === key && !d.rest; })) votes[key] = (votes[key] || 0) + 1;
+    });
+    const inferred = Object.keys(votes).sort(function (a, b) { return votes[b] - votes[a]; })[0];
+    if (!inferred || inferred === pp.effKey) return;
+    out.push({ key: k, ds: ds, label: (DAYS[w] || {}).label || dayName(k), to: inferred,
+      toName: dayName(inferred), planName: pp.effDay.name, count: recs.length });
+  });
+  return out;
+}
+function trainedDayMismatchHTML() {
+  const list = trainedDayMismatches();
+  if (!list.length) return '';
+  return '<div class="dayfix">' + list.map(function (x) {
+    return '<div class="df-row"><span>⚠ <b>' + esc(x.label) + '（' + esc(dateLabel(x.ds)) + '）</b>记了 ' + x.count +
+      ' 组 ' + esc(x.toName) + '，计划却是「' + esc(x.planName) + '」。训练日被顺延改动带跑了。</span>' +
+      '<button type="button" data-act="fix-trained-day" data-date="' + esc(x.ds) + '" data-type="' + esc(x.to) + '">按记录修正</button></div>';
+  }).join('') + '</div>';
 }
 
 /* 训练顺序修订号：
@@ -911,6 +1029,9 @@ const ui = {
   timerTotal: 0,
   timerHandle: null,
   toastHandle: null,
+  /* 超级组接力横幅：只记「用户已关掉哪一轮」的签名，避免同一轮反复弹出。
+     待接力项本身从 records 派生，不存进 state，也不进 JSON 备份。 */
+  ssRelayDismiss: '',
   swapKey: '', swapQuery: '', swapScope: 'same', swapCat: '全部',
   gearQuery: '', gearCat: '全部',
   gearFormId: '', gearReturn: 'gear',
@@ -1222,6 +1343,7 @@ function offDayInfo() {
     label: meta ? meta.label : dayName(ui.day),
     planName: p.effDay.name,
     date: p.w >= 0 ? todayStr(weekDates()[p.w]) : '',
+    isOverride: p.isOverride,
     todayLabel: WD[Number.isFinite(d.getTime()) ? d.getDay() : new Date().getDay()],
   };
 }
@@ -1232,8 +1354,12 @@ function offDayBannerHTML() {
   return '<div class="offday">' +
     '<div class="offday-h"><b>👀 正在查看 ' + esc(o.label) +
       (o.date ? '（' + esc(dateLabel(o.date)) + '）' : '') + ' · ' + esc(o.planName) + '</b></div>' +
-    '<p>这一页<b>仅供查看，不能打卡</b>。所有记录都只属于今天 ' + esc(dateLabel(ui.today)) +
-      '（' + esc(o.todayLabel) + '）；在这里点「完成」以前会把组记到今天，现在已拦住。</p>' +
+    '<p>这一页<b>不能打卡</b>：记录只属于今天 ' + esc(dateLabel(ui.today)) +
+      '（' + esc(o.todayLabel) + '）。但<b>可以改这一天的训练类型</b>（含设为休息 / 标记跳过），只改计划、不动已记的组。</p>' +
+    '<div class="offday-quick">' +
+      '<button type="button" class="oqbtn" data-act="settype" data-day="' + esc(ui.day) + '" data-type="rest">😴 把' + esc(o.label) + '改成休息</button>' +
+      (o.isOverride ? '<button type="button" class="oqbtn sec" data-act="settype" data-day="' + esc(ui.day) + '" data-type="auto">↩ 恢复周计划</button>' : '') +
+    '</div>' +
     '<div class="offday-ops"><button type="button" class="obtn" data-act="back-today">↩ 回到今天（' + esc(o.todayLabel) + '）</button></div>' +
     '<div class="offday-hint">误记到今天的组，仍可在下面卡片点「撤销」清理。</div>' +
   '</div>';
@@ -1802,6 +1928,56 @@ function pairJump(exKey) {
   setTimeout(function () { card.classList.remove('jump-flash'); }, 1800);
 }
 
+/* 超级组接力：状态完全从今天的记录派生，不新增 state 字段、不进备份 / 云同步。
+   只看「最近记的那一组」——若它配了对、且配对动作同轮还没记，就处在接力中。
+   与 completeSet 里 pairRoundOpen 的判定同一口径：A 做完立刻提醒去做 B，
+   B 同轮一记完就结束；不会翻旧账把「配对前早就做完的组」误判成待接力。
+   dismiss 只按签名屏蔽同一轮，下一轮（idx 或动作变化）会重新武装。 */
+function pendingSuperset() {
+  const recs = (state.records || []).filter(r => r.date === ui.today && r.setIndex > 0);
+  if (!recs.length) return null;
+  let r = recs[0];
+  for (let i = 1; i < recs.length; i++) if ((Number(recs[i].ts) || 0) > (Number(r.ts) || 0)) r = recs[i];
+  const pairKey = supersetPartner(r.exKey);
+  if (!pairKey) return null;
+  const pairEx = effEx(findEx(pairKey));
+  if (!pairEx) return null;
+  if (r.setIndex > setCount(pairEx, ui.today)) return null;       // 配对动作没有这一轮
+  if (recFor(pairKey, r.setIndex, ui.today)) return null;         // 配对同轮已完成：接力结束
+  const from = effEx(findEx(r.exKey)) || {};
+  return {
+    fromKey: r.exKey, fromName: r.exName || from.name || r.exKey,
+    toKey: pairKey, toName: pairEx.name, idx: r.setIndex,
+    sig: r.exKey + '|' + pairKey + '|' + r.setIndex,
+    rest: restLabel(restSeconds(pairEx)),
+  };
+}
+
+/* 常驻接力横幅：完成 A 组后一直留在屏幕上，直到配对 B 同轮做完或用户点「知道了」。
+   只在今日真实训练页显示（历史回看 / 非今日只读预览 / 其它 tab 都不打扰）。 */
+function renderSSRelay() {
+  const el = document.getElementById('ssRelay');
+  if (!el) return;
+  const offView = ui.reviewDate || isOffDayView();
+  const p = (!offView && ui.tab === 'today' && !todayProgress().finished) ? pendingSuperset() : null;
+  if (!p) { el.classList.add('hidden'); el.innerHTML = ''; ui.ssRelayDismiss = ''; return; }
+  if (p.sig === ui.ssRelayDismiss) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+  el.innerHTML =
+    '<div class="ssr-row">' +
+      '<div class="ssr-ico">↔</div>' +
+      '<div class="ssr-main">' +
+        '<div class="ssr-title">超级组接力 · 别休息</div>' +
+        '<div class="ssr-sub">' + esc(p.fromName) + ' 第 ' + p.idx + ' 组已记 → 现在做 <b>' + esc(p.toName) + ' 第 ' + p.idx + ' 组</b></div>' +
+      '</div>' +
+      '<button type="button" class="ssr-x" data-act="ss-relay-dismiss" aria-label="关闭接力提示" title="关闭本次接力提示">✕</button>' +
+    '</div>' +
+    '<div class="ssr-acts">' +
+      '<button type="button" class="ssr-go" data-act="ss-relay-jump" data-ex="' + esc(p.toKey) + '">↔ 去做 ' + esc(p.toName) + ' 第 ' + p.idx + ' 组<small>点此跳到该动作 · 做完再休息 ' + esc(p.rest) + '</small></button>' +
+      '<button type="button" class="ssr-later" data-act="ss-relay-dismiss">知道了</button>' +
+    '</div>';
+  el.classList.remove('hidden');
+}
+
 /* ================= ⑥ 训练完成总结 ================= */
 function sessionSummaryHTML() {
   const recs = state.records.filter(r => r.date === ui.today);
@@ -1931,7 +2107,7 @@ function doneSummaryHTML() {
 }
 /* 完成态把「今天练」收进折叠层：不丢纠正入口，也不再占一整行。 */
 function typeSwitchFoldHTML(p) {
-  return '<details class="ts-fold"><summary>调整今天的训练类型<span>仅改计划，不改已记的组</span></summary>' +
+  return '<details class="ts-fold"><summary>调整' + esc(viewDayLabel()) + '的训练类型<span>仅改计划，不改已记的组</span></summary>' +
     typeSwitchHTML(p) + '</details>';
 }
 function sessionHTML(finished) {
@@ -2663,6 +2839,7 @@ function render() {
   const y = window.scrollY;
   blockCache = {};   // 周期状态随日期 / 记录 / 跳过标记变化，每次渲染重算
   document.getElementById('app').innerHTML = view();
+  renderSSRelay();
   syncTabs();
   syncMoreDot();
   window.scrollTo(0, y);
@@ -2687,7 +2864,7 @@ function view() {
   if (ui.tab === 'plan') return head + banner + planEditorHTML();
   /* v24：非今天的训练日给醒目提示，并把整页标成只读预览 */
   const off = isOffDayView();
-  const body = (off ? offDayBannerHTML() : '') + dayTabsHTML() + reviewBarHTML() + todayHTML();
+  const body = (off ? offDayBannerHTML() : '') + dayTabsHTML() + trainedDayMismatchHTML() + reviewBarHTML() + todayHTML();
   return head + banner + (off ? '<div class="offday-view">' + body + '</div>' : body);
 }
 
@@ -3178,17 +3355,28 @@ function dietHTML() {
     '<div class="section-title">今日四餐</div>' + mealsHTML + weightHTML + note;
 }
 
+/* 日期栏后缀：✎ = 手动改过类型（原来写「· 手」，容易被当成手臂日）；
+   跳 = 已跳过；→ = 顺延。有特殊标记时才显示一行图例，避免平时占高度。 */
 function dayTabsHTML() {
-  return '<div class="daytabs">' + DAYS.map(d => {
+  const rows = DAYS.map(d => {
     const pp = planForWeekday(d.key);
     const short = pp.skipped ? '休' : pp.effDay.short;
     const cls = 'daytab' + (weekdayKeyOf(d.key) === weekdayKeyOf(ui.day) ? ' active' : '') + (pp.effDay.rest ? ' rest' : '') + (pp.skipped ? ' skipped' : '') + (pp.isOverride ? ' overridden' : '');
+    const shifted = pp.effDay.key !== d.key;
     const suffix = pp.skipped ? ' · 跳'
-      : pp.isOverride ? ' · 手'
-        : (pp.effDay.key !== d.key ? ' → ' + pp.effDay.short : '');
-    return '<button type="button" class="' + cls + '" data-act="day" data-day="' + d.key + '">' +
-      '<b>' + short + '</b><span>' + d.label + suffix + '</span></button>';
-  }).join('') + '</div>';
+      : pp.isOverride ? ' ✎'
+        : (shifted ? ' → ' + pp.effDay.short : '');
+    return {
+      special: pp.skipped || pp.isOverride || shifted,
+      html: '<button type="button" class="' + cls + '" data-act="day" data-day="' + d.key + '"' +
+        ' title="' + esc(d.label + ' · ' + (pp.isOverride ? '手动设为' + pp.effDay.name : pp.skipped ? '已跳过' : '按周计划')) + '">' +
+        '<b>' + short + '</b><span>' + d.label + suffix + '</span></button>'
+    };
+  });
+  const legend = rows.some(r => r.special)
+    ? '<div class="daytabs-legend"><span><i>✎</i> 手动调整</span><span><i>跳</i> 已跳过</span><span><i>→</i> 顺延</span></div>'
+    : '';
+  return '<div class="daytabs">' + rows.map(r => r.html).join('') + '</div>' + legend;
 }
 
 function defaultRir(ex) {
@@ -3339,7 +3527,7 @@ function typeSwitchHTML(p) {
   ).join('');
   const restOn = cur === 'rest';
   const autoOn = !cur;
-  let html = '<div class="typeswitch"><span class="ts-label">今天练</span>' + btns +
+  let html = '<div class="typeswitch"><span class="ts-label">' + esc(viewDayLabel()) + '练</span>' + btns +
     '<button type="button" class="type-btn' + (restOn ? ' on' : '') + '" data-act="settype" data-day="' + esc(ui.day) + '" data-type="rest">休</button>' +
     '<button type="button" class="type-btn auto' + (autoOn ? ' on' : '') + '" data-act="settype" data-day="' + esc(ui.day) + '" data-type="auto">自动</button></div>';
   if (cur) {
@@ -3349,13 +3537,12 @@ function typeSwitchHTML(p) {
   return html;
 }
 function skipToggleHTML(p) {
-  return '<div class="skip-bar"><span>没空 / 有事没练？点此把今天标记为「跳过」，之后的训练会自动顺延一天（原本的休息日会被顶成训练日）。</span>' +
-    '<button type="button" class="btn sec" data-act="skip" data-day="' + esc(ui.day) + '">⏭ 标记今天跳过</button></div>';
+  return '<div class="skip-bar"><span>没空 / 有事没练？点此把' + esc(viewDayLabel()) + '标记为「跳过」，之后的训练会自动顺延一天（原本的休息日会被顶成训练日）。</span>' +
+    '<button type="button" class="btn sec" data-act="skip" data-day="' + esc(ui.day) + '">⏭ 标记' + esc(viewDayLabel()) + '跳过</button></div>';
 }
 function skippedHTML(p) {
-  const WD = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
   const ds = todayStr(weekDates()[p.w]);
-  return '<div class="rest-card skip"><b>' + WD[p.w] + '（' + dateLabel(ds) + '）已标记跳过</b>' +
+  return '<div class="rest-card skip"><b>' + esc((DAYS[p.w] || {}).label || dayName(p.weekdayKey)) + '（' + dateLabel(ds) + '）已标记跳过</b>' +
     '<p>本应练「' + esc(p.effDay.name) + '」，已顺延到后续日期；本周少做一次，下周自动恢复。' +
     '顺延后的完整安排见下方「周计划总览」（规则页）。</p>' +
     '<button type="button" class="btn" data-act="unskip" data-day="' + esc(ui.day) + '">↩ 取消跳过，恢复今日训练</button></div>';
@@ -6612,12 +6799,22 @@ function completeSet(exKey, idx) {
   const pairEx = pairKey ? effEx(findEx(pairKey)) : null;
   const pairRoundOpen = !!(pairEx && idx <= setCount(pairEx, ui.today) && !recFor(pairKey, idx, ui.today));
   const restMsg = '休息 ' + restLabel(restSeconds(ex));
+  /* 新的一轮接力（签名变化）才震动 / 响铃一次，遵守用户的休息提醒设置；
+     同一轮内重复记录、冷启动恢复都不会再响，避免打扰。 */
+  if (pairRoundOpen) {
+    const sig = exKey + '|' + pairKey + '|' + idx;
+    if (ui.ssRelayDismiss !== sig) {
+      restAlert();
+      ui.ssRelayDismiss = '';   // 新接力：清掉上一轮的「知道了」屏蔽
+    }
+  }
   if (prevMax > 0 && w > prevMax) {
     toast('🏆 重量新纪录！' + ex.name + ' ' + w + ' kg × ' + r + ' 次，此前最大 ' + prevMax + ' kg' + (pairRoundOpen ? '' : ' · ' + restMsg));
   } else if (prevMaxReps > 0 && r > prevMaxReps) {
     toast('🏆 次数新纪录！' + ex.name + ' ' + w + ' kg × ' + r + ' 次，此前最多 ' + prevMaxReps + ' 次' + (pairRoundOpen ? '' : ' · ' + restMsg));
   } else if (pairRoundOpen) {
-    toast('已记录 · 超级组：不休息，现在去做 ' + (pairEx || {}).name);
+    /* 详细指引交给常驻接力横幅，toast 只作轻量确认，避免两处重复遮挡 */
+    toast('✓ 已记录 · 看下方接力提示');
   } else if (pairEx) {
     toast('已记录 · 本轮超级组完成 · ' + restMsg);
   } else {
@@ -6641,6 +6838,16 @@ function isReviewWriteAct(act) {
   /* block-* 是周期化的写操作（跳过 / 顺延 / 取消 / 提前减量），
      只读回看与「看别的训练日」时同样要拦住，否则预览状态下会改掉本周周期。 */
   return /^(diet-|done|undo|use-suggest|step|set-rir|uselast|addset|start-rest|skip|unskip|settype|start-session|end-session|skip-timer|superset-open|pair-jump|pair-preset|warmup|cardio|plan-|block-|set-mode|edit-ex|open-swap|swap-random|plate|set-alert|import|clear|reset-|note|body-|gear-|rec-|deload|del-today-|save-)/.test(act);
+}
+/* v46：非今天（但仍是本周）的日期允许改「训练类型 / 跳过」。
+   这三项按真实日期写 typeOverride / skips，只改计划，不会像 completeSet 那样
+   把组记到 ui.today。历史回看（ui.reviewDate）跨周，仍一律禁止。 */
+function isPlanEditAct(act) { return /^(settype|skip|unskip)$/.test(act); }
+function viewDayLabel() {
+  const k = weekdayKeyOf(ui.day);
+  if (k === weekdayKeyOf(todayWeekdayKey())) return '今天';
+  const d = DAYS.find(x => weekdayKeyOf(x.key) === k);
+  return d ? d.label : '这天';
 }
 
 document.addEventListener('click', function (e) {
@@ -6688,8 +6895,8 @@ document.addEventListener('click', function (e) {
     ui.day = todayWeekdayKey(); ui.offDay = false; ui.tab = 'today'; ui.reviewDate = '';
     window.scrollTo(0, 0); saveUI(); render(); return;
   }
-  if (isOffDayView() && act !== 'undo' && isReviewWriteAct(act)) {
-    toast('正在查看别的训练日（只读），点「回到今天」才能打卡');
+  if (isOffDayView() && act !== 'undo' && isReviewWriteAct(act) && !isPlanEditAct(act)) {
+    toast('正在查看别的训练日：可以改训练类型，但打卡请点「回到今天」');
     return;
   }
   /* v18：更多面板 / 晨间恢复与热身区折叠 */
@@ -6742,10 +6949,17 @@ document.addEventListener('click', function (e) {
   }
   else if (act === 'skip') {
     const d = el.dataset.day || ui.day;
-    confirmDialog('标记今天跳过？', '将隐藏 ' + dayName(d) + ' 的训练安排（可随时取消跳过恢复）。', '跳过', function () { toggleSkip(d, true); });
+    confirmDialog('标记' + viewDayLabel() + '跳过？', '将隐藏 ' + dayName(d) + ' 的训练安排（可随时取消跳过恢复）。', '跳过', function () { toggleSkip(d, true); });
   }
   else if (act === 'unskip') toggleSkip(el.dataset.day || ui.day, false);
   else if (act === 'settype') toggleType(el.dataset.day || ui.day, el.dataset.type);
+  else if (act === 'fix-trained-day') {
+    const fds = el.dataset.date, ftp = el.dataset.type;
+    state.typeOverride = state.typeOverride || {};
+    if (ftp === 'auto') delete state.typeOverride[fds]; else state.typeOverride[fds] = ftp;
+    if (state.skips) delete state.skips[fds];
+    save(); render(); toast('已按训练记录修正当天安排');
+  }
   else if (act === 'done') completeSet(el.dataset.ex, Number(el.dataset.set));
   else if (act === 'undo') undoSet(el.dataset.ex, Number(el.dataset.set));
   else if (act === 'use-suggest') applySuggestedWeight(el.dataset.ex);
@@ -6963,6 +7177,12 @@ document.addEventListener('click', function (e) {
   else if (act === 'plan-pair') applyPairPresets(el.dataset.day);
   else if (act === 'superset-clear') clearSuperset(el.dataset.ex);
   else if (act === 'pair-jump') pairJump(el.dataset.ex);
+  else if (act === 'ss-relay-jump') pairJump(el.dataset.ex);
+  else if (act === 'ss-relay-dismiss') {
+    const p = pendingSuperset();
+    if (p) ui.ssRelayDismiss = p.sig;
+    renderSSRelay(); saveUI();
+  }
   else if (act === 'warmup') {
     const i = Number(el.dataset.i); if (!Number.isFinite(i)) return;
     const arr = state.warmup[ui.today] || (state.warmup[ui.today] = []);

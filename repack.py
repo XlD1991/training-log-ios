@@ -40,6 +40,10 @@ def main():
         sys.exit("找不到 www 目录: " + args.www)
 
     output = args.output or os.path.splitext(args.ipa)[0] + "-updated.ipa"
+    # 同路径会把输入先截断成空壳再读，直接毁掉原包：必须挡住。
+    if os.path.abspath(output) == os.path.abspath(args.ipa):
+        sys.exit("输入与输出不能是同一个文件；请先输出到别的路径再替换。")
+
     new_files = collect(args.www)
     replaced = kept = 0
 
