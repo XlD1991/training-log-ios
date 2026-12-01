@@ -989,11 +989,78 @@ function dayPositions(day) {
   return out;
 }
 
-/* 应用用户对动作的自定义：卡片、组数、双进阶、组间休息都走这里 */
-function effEx(ex) {
-  if (!ex || !state.overrides) return ex;
-  const o = state.overrides[ex.key];
-  return o ? Object.assign({}, ex, o) : ex;
+/* ================= ⑦ 器械周期轮换（每 4 周换一批同类器械） =================
+   动作库 136 个，模板只排了 20 个，其余全躺在「轮换池」里永远上不了场。
+   这里让同类器械跟着容量周期自动顶替：
+   - 主项固定（深蹲 / 卧推 / 划船 / 倒蹬 / 塔式推胸），保证力量进步可追踪
+   - 其余动作从同 pattern 的器械里确定性选一个，刷新页面不会跳
+   - 第一个周期仍用模板建立基线，第 2 个周期（第 5 周）起开始换
+   - 纯派生：不写 state、不进备份、不改历史；用户手动换过的动作优先，不再自动轮换 */
+const ROT_LOCK = ['杠铃平板卧推', '杠铃俯身划船', '杠铃深蹲', '倒蹬', '塔式推胸'];
+let rotCache = {};
+let rotAltsCache = {};
+function rotationOn() {
+  const s = state.settings || {};
+  return s.rotation !== false;
+}
+/* 同 pattern 的候选器械：排除自己、排除主项（避免和当天主项撞车）、排除未确认器械 */
+function rotationAltsFor(pattern, selfName) {
+  const ck = pattern + '|' + selfName;
+  if (rotAltsCache[ck]) return rotAltsCache[ck];
+  const out = allGear().filter(g =>
+    g.pattern === pattern && g.name !== selfName &&
+    ROT_LOCK.indexOf(g.name) < 0 && g.status !== '待确认');
+  rotAltsCache[ck] = out;
+  return out;
+}
+/* 周期序号按「距首条记录的自然周」算，同一周内恒定。
+   不能用 trainedWeeksEndingAt：当周没记录时它按上周算，周一练完一次就会跳一格，
+   导致同一天里动作从模板突然变成轮换、已记录的组串到别的器械上。 */
+function rotationCycleIndex(ws) {
+  const recs = state.records;
+  if (!recs || !recs.length) return 0;
+  let first = recs[0].date;
+  for (let i = 1; i < recs.length; i++) if (recs[i].date && recs[i].date < first) first = recs[i].date;
+  if (!first) return 0;
+  const w0 = weekStartOf(first);
+  const diff = Math.floor((new Date(ws + 'T00:00:00') - new Date(w0 + 'T00:00:00')) / (7 * 86400000));
+  return Math.floor(Math.max(0, diff) / BLOCK_WEEKS);
+}
+function rotationGearFor(ex, dateStr) {
+  if (!rotationOn() || !ex || !ex.pattern) return null;
+  if (ROT_LOCK.indexOf(ex.name) >= 0) return null;
+  if (state.overrides && state.overrides[ex.key]) return null;
+  const ws = weekStartOf(dateStr || ui.today);
+  const ck = ws + '|' + ex.key;
+  if (rotCache[ck] !== undefined) return rotCache[ck];
+  let out = null;
+  const cycle = rotationCycleIndex(ws);
+  if (cycle > 0) {
+    const alts = rotationAltsFor(ex.pattern, ex.name);
+    if (alts.length) {
+      /* 用动作 key 做稳定偏移，避免同一天多个同 pattern 动作选到同一台器械 */
+      let h = 0;
+      const seed = ex.key || ex.name || '';
+      for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) % 997;
+      out = alts[(cycle + h) % alts.length];
+    }
+  }
+  rotCache[ck] = out;
+  return out;
+}
+/* 应用用户对动作的自定义：卡片、组数、双进阶、组间休息都走这里。
+   优先级：手动自定义 > 周期轮换 > 模板。 */
+function effEx(ex, dateStr) {
+  if (!ex) return ex;
+  const o = state.overrides && state.overrides[ex.key];
+  if (o) return Object.assign({}, ex, o);
+  const rg = rotationGearFor(ex, dateStr);
+  if (!rg) return ex;
+  return Object.assign({}, ex, {
+    name: rg.name, kind: rg.kind, restSec: rg.rest,
+    gearId: rg.id, gearName: rg.gear, gearPattern: rg.pattern, gearNote: rg.note,
+    baseName: ex.name, rotated: true,
+  });
 }
 function clampInt(v, min, max, fallback) {
   const n = parseInt(v, 10);
@@ -1372,26 +1439,35 @@ function offDayBannerHTML() {
        新记录读显式 gearId；v28 之前的老记录没有该字段，按写入时的 exName 反查器械库回填。
    截图场景（先换 g117 平板推胸、当天用新名记的组）会被认作新器械段，
    更早用「杠铃平板卧推」记的组被隔离。手动改名不动 gearId，因此不会误分段。 */
-function segMatches(r, exKey) {
-  const ex = effEx(findEx(exKey));
-  if (!ex || !ex.gearId) return true;                 // 未换器械：历史全算
-  if (r.gearId) return r.gearId === ex.gearId;        // 新记录：显式器械标识
+/* gearId 可选：查历史时必须由调用方传入「那一天该用的器械」。
+   不传时退回 effEx(今天) 的结果——那适合记录当天组次的场景，
+   但拿它判断历史会把别的器械 / 别的周期的记录全部滤掉。 */
+function segMatches(r, exKey, gearId) {
+  let gid = gearId;
+  if (gid === undefined) {
+    const ex = effEx(findEx(exKey));
+    gid = ex && ex.gearId;
+  }
+  if (!gid) return true;                       // 未换器械：历史全算
+  if (r.gearId) return r.gearId === gid;       // 新记录：显式器械标识
   const g = allGear().find(x => x.name === (r.exName || '')); // 老记录：按名称回填
-  return !!g && g.id === ex.gearId;
+  return !!g && g.id === gid;
 }
 function segRecs(exKey, arr) {
   return (arr || state.records).filter(r => r.exKey === exKey && segMatches(r, exKey));
 }
-function recsFor(exKey, date) {
-  return state.records.filter(r => r.exKey === exKey && r.date === date && segMatches(r, exKey)).sort((a, b) => a.setIndex - b.setIndex);
+/* gearId 可选：传了就只看同一台器械的记录。周期轮换后不同器械重量不可比，
+   沿用上一个器械的重量会直接给出错误建议；旧记录没有 gearId 时保留兼容。 */
+function recsFor(exKey, date, gearId) {
+  return state.records.filter(r => r.exKey === exKey && r.date === date && segMatches(r, exKey, gearId)).sort((a, b) => a.setIndex - b.setIndex);
 }
 function recFor(exKey, idx, date) {
   return state.records.find(r => r.exKey === exKey && r.setIndex === idx && r.date === date) || null;
 }
-function lastSessionFor(exKey, beforeDate) {
-  const dates = [...new Set(state.records.filter(r => r.exKey === exKey && r.date < beforeDate && segMatches(r, exKey)).map(r => r.date))].sort().reverse();
+function lastSessionFor(exKey, beforeDate, gearId) {
+  const dates = [...new Set(state.records.filter(r => r.exKey === exKey && r.date < beforeDate && segMatches(r, exKey, gearId)).map(r => r.date))].sort().reverse();
   if (!dates.length) return null;
-  return { date: dates[0], sets: recsFor(exKey, dates[0]) };
+  return { date: dates[0], sets: recsFor(exKey, dates[0], gearId) };
 }
 function lastSessionRir(exKey, beforeDate) {
   const last = lastSessionFor(exKey, beforeDate);
@@ -2285,29 +2361,38 @@ function saveBody() {
 }
 
 /* ================= ⑥ 器械占用一键换同类 ================= */
+/* 轮流换：每次点取当前器械的下一台，而不是永远第一台（点两次还是同一个是旧 bug） */
+function nextSwapCandidates(ex) {
+  const alt = allGear().filter(g =>
+    g.pattern === ex.pattern && g.id !== ex.gearId &&
+    ROT_LOCK.indexOf(g.name) < 0 && g.status !== '待确认');
+  return alt;
+}
 function swapRandom(exKey) {
   const ex = effEx(findEx(exKey));
   if (!ex) return;
-  const alt = allGear().filter(g => g.pattern === ex.pattern && g.id !== ex.gearId);
+  const alt = nextSwapCandidates(ex);
   if (!alt.length) { toast('没有同类替代器械'); return; }
-  applySwap(exKey, alt[0].id);
+  const cur = alt.findIndex(g => g.id === ex.gearId);
+  applySwap(exKey, alt[(cur + 1) % alt.length].id);
 }
 /* 单点即永久改计划的动作，先二次确认再替换，避免误触 */
 function requestSwapRandom(exKey) {
   const ex = effEx(findEx(exKey));
   if (!ex) return;
-  const alt = allGear().filter(g => g.pattern === ex.pattern && g.id !== ex.gearId);
+  const alt = nextSwapCandidates(ex);
   if (!alt.length) { toast('没有同类替代器械'); return; }
-  const target = alt[0];
+  const cur = alt.findIndex(g => g.id === ex.gearId);
+  const target = alt[(cur + 1) % alt.length];
   confirmDialog('换成同类替代？', '将把「' + ex.name + '」替换为「' + target.name + '」。原动作会被替换，可稍后在器械库换回。', '换一个', function () {
     applySwap(exKey, target.id); toast('已换成 ' + target.name);
   });
 }
 function guessFor(ex, idx, date, field) {
-  ex = effEx(ex);
-  const today = recsFor(ex.key, date);
+  ex = effEx(ex, date);
+  const today = recsFor(ex.key, date, ex.gearId);
   if (today.length) return today[today.length - 1][field];
-  const last = lastSessionFor(ex.key, date);
+  const last = lastSessionFor(ex.key, date, ex.gearId);
   if (last) {
     const same = last.sets.find(s => s.setIndex === idx);
     if (same) return same[field];
@@ -2435,9 +2520,9 @@ function plateauInfo(ex, date) {
   return { stuck: stuck, weeks: weeks, best: Math.round(best * 10) / 10, bestWeight: sess[sess.length - 1].w };
 }
 function progression(ex, date) {
-  ex = effEx(ex);
-  const today = recsFor(ex.key, date);
-  const last = lastSessionFor(ex.key, date);
+  ex = effEx(ex, date);
+  const today = recsFor(ex.key, date, ex.gearId);
+  const last = lastSessionFor(ex.key, date, ex.gearId);
   const base = today.length ? today : (last ? last.sets : null);
   if (!base || !base.length) return { level: 'neutral', text: '首次记录：选一个能留 1—2 次余力的重量，先摸清起点' };
   // 双进阶触发：看第一组（最重组）。第一组次数到上限且还有余力（RIR≥1，非咬牙力竭）即可加重，不要求所有组都达标
@@ -3452,11 +3537,11 @@ function setRowHTML(ex, idx) {
 }
 
 function cardHTML(ex, i) {
-  ex = effEx(ex);
+  ex = effEx(ex, ui.today);
   const custom = !!(state.overrides && state.overrides[ex.key]);
   const base = findEx(ex.key);
   const swapped = !!ex.gearId;
-  const last = lastSessionFor(ex.key, ui.today);
+  const last = lastSessionFor(ex.key, ui.today, ex.gearId);
   const lastText = last ? '上次 ' + dateLabel(last.date) + '：' + last.sets.map(s => s.weight + '×' + s.reps).join(' / ') : '暂无历史记录，今天建立起点';
   const pg = progression(ex, ui.today);
   const rows = [];
@@ -3466,7 +3551,7 @@ function cardHTML(ex, i) {
     '<button type="button" class="exname' + (custom ? ' custom' : '') + '" data-act="edit-ex" data-ex="' + ex.key + '" title="点击编辑动作">' +
     esc(ex.name) + '<span class="pen">✎</span></button>' +
     '<span class="tag">' + esc(ex.kind) + '</span>' + (custom ? '<span class="tag edited">已自定义</span>' : '') +
-    (swapped ? '<span class="tag swapped">已换器械</span>' : '') +
+    (swapped ? '<span class="tag swapped">' + (ex.rotated ? '本周期轮换' : '已换器械') + '</span>' : '') +
     (supersetPartner(ex.key) ? '<span class="tag pair" role="button" tabindex="0" data-act="pair-jump" data-ex="' + esc(supersetPartner(ex.key)) + '" title="超级组：做完这个一组立刻去做对方，成对完成再休息。点击跳到配对动作">↔ ' + supersetSelfLabel(ex.key) + ' 交替：' + esc((findEx(supersetPartner(ex.key)) || { name: '?' }).name) + '</span>' : '') +
     '</div>' +
     '<button type="button" class="swap-btn" data-act="open-swap" data-ex="' + ex.key + '" title="从器械库一键替换动作">⇄<span>替换</span></button>' +
@@ -3477,7 +3562,9 @@ function cardHTML(ex, i) {
     '<div class="meta">目标 ' + esc(ex.target) + ' · RIR ' + esc(ex.rir) + ' · 组间 ' + esc(restLabel(restSeconds(ex))) +
       (function () { const rm = oneRMFor(ex.key); return rm ? ' · 估 1RM ≈ ' + rm + ' kg（理论最大值）' : ''; })() + '</div>' +
     (swapped ? '<div class="gearline">⇄ 原 ' + esc(ex.baseName || (base ? base.name : '')) + ' → ' + esc(ex.gearName || '') +
-      '（' + esc(ex.gearPattern || '') + '）' + (ex.gearNote ? '<br><span>' + esc(ex.gearNote) + '</span>' : '') + '</div>' : '') +
+      '（' + esc(ex.gearPattern || '') + '）' + (ex.gearNote ? '<br><span>' + esc(ex.gearNote) + '</span>' : '') +
+      (ex.rotated ? '<br><span class="rot-tip">本周期轮换：这台器械第一次上，重量按当天手感重新摸，别照搬原器械的数字；练完它会记进这台器械自己的历史。</span>' : '') +
+      '</div>' : '') +
     '<div class="cue">' + esc(ex.cue) + '</div>' +
     '<div class="noteline">备注<input class="exnote" data-exnote="' + ex.key + '" placeholder="私人提示，如：左肩下沉" value="' + esc((state.notes && state.notes[ex.key]) || '') + '"></div>' +
     '<div class="last"><b>↺ 上次</b> ' + esc(lastText) + '</div>' +
@@ -4195,6 +4282,10 @@ function settingsBoxHTML() {
   const seg = [['off', '关'], ['vibrate', '震动'], ['sound', '响铃'], ['both', '都开']].map(function (o) {
     return '<button type="button" class="seg-btn' + (s === o[0] ? ' on' : '') + '" data-act="set-alert" data-v="' + o[0] + '">' + o[1] + '</button>';
   }).join('');
+  const rot = (state.settings && state.settings.rotation !== false) ? 'on' : 'off';
+  const rotSeg = [['on', '每 4 周自动换'], ['off', '固定不动']].map(function (o) {
+    return '<button type="button" class="seg-btn' + (rot === o[0] ? ' on' : '') + '" data-act="set-rot" data-v="' + o[0] + '">' + o[1] + '</button>';
+  }).join('');
   const m = (state.settings && state.settings.mode) || 'ppl';
   const modeSeg = [['ppl', '推/拉/腿/上/下'], ['five', '胸/背/肩/手臂/腿']].map(function (o) {
     return '<button type="button" class="seg-btn' + (m === o[0] ? ' on' : '') + '" data-act="set-mode" data-v="' + o[0] + '" title="' + (o[0] === 'ppl' ? '推荐：练 5 天，每个肌群每周 2 次，容量分两次吃完' : '备选：练 5 天，每个肌群每周 1 次，单次容量集中') + '">' + o[1] + '</button>';
@@ -4202,6 +4293,7 @@ function settingsBoxHTML() {
   return '<div class="section-title">训练分化模式</div><div class="set-box">选择每周怎么排（切换后当天计划立即变化；历史记录按日期保存不受影响）：<div class="seg">' + modeSeg + '</div>' +
     '<div class="note"><b>默认推荐推 / 拉 / 腿 / 上 / 下</b>：每个肌群每周练 2 次，同样的周容量分两次吃完，单次疲劳更低、后段动作质量更稳，这是增肌效率更高的一种排法。<br><b>5 分化属于备选</b>：周一胸 · 周二背 · 周三肩 · 周五手臂 · 周六腿，周四 / 周日有氧恢复日。每个肌群每周只练 1 次，且胸日一次堆到 15 组，第 4—5 个动作的实际有效组会明显打折；腿部容量也偏低（股四 6 组、臀 0 组）。想换口味可以切过去，不建议长期当主方案。</div></div>' +
     '<div class="section-title">组间休息提醒</div><div class="set-box">休息结束时是否震动 / 响铃（切到后台后回到页面会立即提醒）：<div class="seg">' + seg + '</div></div>' +
+    '<div class="section-title">器械周期轮换</div><div class="set-box">动作库有 136 台器械，模板只排了 20 个。开启后每 4 周从同类器械里换一批，让轮换池里的器械逐步上场；深蹲 / 卧推 / 划船 / 倒蹬 / 塔式推胸 这 5 个主项固定不动，保证力量进步可追踪。<br>换器械那周它的重量按当天手感重新摸，各台器械的历史分开记，不会拿旧器械的数字给新器械。<div class="seg">' + rotSeg + '</div></div>' +
     coachSettingsHTML();
 }
 
@@ -6770,7 +6862,7 @@ function startTimer(exKey) {
 function completeSet(exKey, idx) {
   const row = document.querySelector('.card[data-ex="' + exKey + '"] .setrow[data-set="' + idx + '"]');
   if (!row) return;
-  const ex = effEx(findEx(exKey));
+  const ex = effEx(findEx(exKey), ui.today);
   if (!ex) return;
   const w = parseFloat(row.querySelector('.w').value);
   const r = parseInt(row.querySelector('.r').value, 10);
@@ -6837,7 +6929,7 @@ function undoSet(exKey, idx) {
 function isReviewWriteAct(act) {
   /* block-* 是周期化的写操作（跳过 / 顺延 / 取消 / 提前减量），
      只读回看与「看别的训练日」时同样要拦住，否则预览状态下会改掉本周周期。 */
-  return /^(diet-|done|undo|use-suggest|step|set-rir|uselast|addset|start-rest|skip|unskip|settype|start-session|end-session|skip-timer|superset-open|pair-jump|pair-preset|warmup|cardio|plan-|block-|set-mode|edit-ex|open-swap|swap-random|plate|set-alert|import|clear|reset-|note|body-|gear-|rec-|deload|del-today-|save-)/.test(act);
+  return /^(diet-|done|undo|use-suggest|step|set-rir|uselast|addset|start-rest|skip|unskip|settype|start-session|end-session|skip-timer|superset-open|pair-jump|pair-preset|warmup|cardio|plan-|block-|set-mode|edit-ex|open-swap|swap-random|plate|set-alert|set-rot|import|clear|reset-|note|body-|gear-|rec-|deload|del-today-|save-)/.test(act);
 }
 /* v46：非今天（但仍是本周）的日期允许改「训练类型 / 跳过」。
    这三项按真实日期写 typeOverride / skips，只改计划，不会像 completeSet 那样
@@ -6974,6 +7066,14 @@ document.addEventListener('click', function (e) {
     d[f] = v; save();
   }
   else if (act === 'set-alert') { state.settings = Object.assign({}, state.settings || {}, { restAlert: el.dataset.v }); save(); render(); }
+  else if (act === 'set-rot') {
+    const on = el.dataset.v !== 'off';
+    state.settings = Object.assign({}, state.settings || {}, { rotation: on });
+    /* 缓存里存的是「这一周该换成哪台」，开关一变必须清掉，否则不会立即生效 */
+    rotCache = {};
+    save(); render();
+    toast(on ? '已开启：每 4 周自动轮换同类器械' : '已关闭：动作按模板固定');
+  }
   else if (act === 'set-mode') {
     /* 两套分化的 day.key 不同（mon… / chest…），切换时把当前选中日映射到新模式同一位置 */
     const oldIdx = DAYS.findIndex(d => d.key === ui.day);
