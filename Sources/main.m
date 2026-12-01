@@ -223,9 +223,10 @@ static NSString *TLMimeType(NSString *path) {
                     [safeKey appendFormat:@"%C", ch];
             }
             if (!safeKey.length) continue;
+            NSString *valStr = (NSString *)val;
             NSMutableString *safeVal = [NSMutableString string];
-            for (NSInteger i = 0; i < val.length; i++) {
-                unichar ch = [val characterAtIndex:i];
+            for (NSInteger i = 0; i < valStr.length; i++) {
+                unichar ch = [valStr characterAtIndex:i];
                 if (ch >= 32 && ch != 127) [safeVal appendFormat:@"%C", ch];
             }
             NSString *kV = [safeKey copy], *vV = [safeVal copy];
