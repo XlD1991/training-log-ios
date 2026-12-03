@@ -62,7 +62,7 @@
     eq(qa('#tabbar button').length, 5, '底部导航 5 个入口（含饮食）');
     eq(qa('#app .card[data-ex]').length, 5, '周五 5 个动作卡片');
     ok(has('上肢'), '副标题显示当天训练主题');
-    ok(has('0 / 14 组'), '进度显示 0 / 14 组');
+    ok(has('0 / 15 组'), '进度显示 0 / 15 组');
     ok(has('坐姿卷腹'), '新增的核心动作出现在周五');
     ok(!!q('#app [data-act="start-session"]'), '有「开始训练计时」入口');
     eq(!!q('#app [data-act="block-skip"]'), false, '无记录时不显示周期状态条');
@@ -86,7 +86,7 @@
     ok(!!(state.sessions['2026-11-20'] || {}).start, '未手动计时也会自动记训练开始');
     ok(!q('#timer').classList.contains('hidden'), '完成后自动开始组间休息');
     ok(!!q('.card[data-ex="fri-1"] .setrow[data-set="1"] .setdone'), '该组切换为已完成态');
-    ok(has('1 / 14 组'), '进度更新为 1 / 14 组');
+    ok(has('1 / 15 组'), '进度更新为 1 / 15 组');
 
     /* 次数留空 */
     inp('.card[data-ex="fri-1"] .setrow[data-set="2"] input.r', '');
@@ -124,11 +124,11 @@
     cs('.card[data-ex="fri-5"] [data-act="addset"]', '加一组');
     eq(qa('.card[data-ex="fri-5"] .setrow').length, 3, '加组后变 3 组');
     eq(state.extra['fri-5|2026-11-20'], 1, '加组记入 extra');
-    ok(has('1 / 15 组'), '总组数同步到 15');
+    ok(has('1 / 16 组'), '总组数同步到 16');
 
     cs('.card[data-ex="fri-1"] .setrow[data-set="1"] [data-act="undo"]', '撤销第 1 组');
     eq(state.records.length, 0, '撤销后记录清零');
-    ok(has('0 / 15 组'), '进度回落到 0 / 15 组');
+    ok(has('0 / 16 组'), '进度回落到 0 / 16 组');
 
     /* 重新记一组，供后续流程使用 */
     inp('.card[data-ex="fri-1"] .setrow[data-set="1"] input.w', 50);
@@ -331,7 +331,7 @@
     cs('#tabbar [data-tab="plan"]', '进入计划页');
     ok(has('编辑我的训练计划'), '计划页标题');
     ok(has('当前模式'), '显示当前分化模式');
-    eq(qa('#app [data-act="plan-delex"]').length, 27, '计划内 27 个动作');
+    eq(qa('#app [data-act="plan-delex"]').length, 28, '计划内 28 个动作');
     ok(!!q('#app [data-act="plan-pair"]'), '有科学配对一键套用');
     ok(has('躯干屈'), '卷腹动作模式与器械库一致');
 
@@ -349,10 +349,10 @@
     cs('#app [data-act="plan-delex"][data-ek="fri-5"]', '删除卷腹');
     ok(!!q('#confirm [data-act="confirm-yes"]'), '删除有二次确认');
     cs('#confirm [data-act="confirm-yes"]', '确认删除');
-    eq(EX.length, 26, '计划动作减到 26');
+    eq(EX.length, 27, '计划动作减到 27');
     ok(!!q('#app [data-act="plan-reset"]'), '出现「恢复模板」按钮');
     cs('#app [data-act="plan-reset"]', '恢复模板');
-    eq(EX.length, 27, '恢复模板后回到 27 个动作');
+    eq(EX.length, 28, '恢复模板后回到 28 个动作');
     junk('计划页');
     cs('#tabbar [data-tab="today"]', '回到今日');
   });
@@ -371,7 +371,7 @@
     cs('[data-tab="backup"]', '回设置页');
     cs('[data-act="set-mode"][data-v="ppl"]', '切回推拉腿');
     eq(state.settings.mode, 'ppl', '模式回到 ppl');
-    eq(EX.length, 27, '推拉腿 27 个动作');
+    eq(EX.length, 28, '推拉腿 28 个动作');
     ok('PPL 计划含手臂与核心直接组', ['mon-6', 'tue-6', 'fri-5'].every(function (k) { return EX.some(function (e) { return e.key === k; }); }));
     /* 五分化核心补齐 + 小肌群覆盖汇总 */
     (function () {
@@ -827,8 +827,8 @@
     cs('#app [data-act="settype"][data-type="wed"]', '把今天改成腿日');
     ok(!!state.typeOverride['2026-11-20'], '覆盖已记录');
     ok(has('腿'), '页面显示腿日');
-    ok(qa('#app .card[data-ex]').length === 5, '换成腿日 5 个动作');
-    ok(has('/ 15 组'), '进度按腿日组数计算');
+    ok(qa('#app .card[data-ex]').length === 6, '换成腿日 6 个动作');
+    ok(has('/ 18 组'), '进度按腿日组数计算');
     cs('#app [data-act="settype"][data-type="auto"]', '恢复自动');
     ok(!state.typeOverride['2026-11-20'], '覆盖已清除');
     eq(qa('#app .card[data-ex]').length, before, '恢复原来的动作数');
@@ -1019,7 +1019,7 @@
     ok(!has('交替：?'), '页面不出现指向已删动作的交替标签');
     cs('#tabbar [data-tab="plan"]', '回计划页');
     cs('#app [data-act="plan-reset"]', '恢复模板');
-    eq(EX.length, 27, '恢复模板后动作数回到 27');
+    eq(EX.length, 28, '恢复模板后动作数回到 28');
   });
 
   /* ============ 24 导入备份（真实文件） ============ */

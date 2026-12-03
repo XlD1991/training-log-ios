@@ -50,7 +50,7 @@ const GEAR = [
   {"id":"g22","cat":"推肩区","gear":"站姿挂片推肩","name":"站姿挂片推肩","pattern":"垂直推","muscle":"前束 · 中束","kind":"固定器械","rest":120,"status":"轮换池","note":"站姿对核心稳定要求更高"},
   {"id":"g23","cat":"推肩区","gear":"卧式推肩机","name":"卧式推肩","pattern":"垂直推","muscle":"前束 · 中束","kind":"固定器械","rest":120,"status":"轮换池","note":"卧式角度更偏上胸/前束"},
   {"id":"g24","cat":"推肩区","gear":"哑铃 + 哑铃凳","name":"哑铃坐姿推举","pattern":"垂直推","muscle":"前束 · 中束","kind":"自由重量","rest":120,"status":"计划中","note":"周一主项；肘不过度外展，肩胛稳定"},
-  {"id":"g25","cat":"推肩区","gear":"哑铃","name":"哑铃侧平举","pattern":"肩外展","muscle":"中束","kind":"自由重量","rest":75,"status":"计划中","note":"周一 + 周五各 3 组，中束合计 6 组/周"},
+  {"id":"g25","cat":"推肩区","gear":"哑铃","name":"哑铃侧平举","pattern":"肩外展","muscle":"中束","kind":"自由重量","rest":75,"status":"计划中","note":"周一 4 组 + 周三 3 组 + 周五 4 组，中束合计 11 组/周"},
   {"id":"g26","cat":"推肩区","gear":"杠铃 + 深蹲架","name":"杠铃站姿推举","pattern":"垂直推","muscle":"前束 · 中束 · 核心","kind":"自由重量","rest":150,"status":"轮换池","note":"全身张力高，可与哑铃推举周期替换"},
   {"id":"g27","cat":"背部 / 拉区","gear":"反手下拉机","name":"反手下拉","pattern":"垂直拉","muscle":"背阔 · 肱二头","kind":"固定器械","rest":120,"status":"计划中","note":"周二垂直拉；清单未见标准正手高位下拉"},
   {"id":"g28","cat":"背部 / 拉区","gear":"挂片剪刀拉背机","name":"挂片剪刀拉背","pattern":"垂直拉","muscle":"背阔 · 上背","kind":"固定器械","rest":120,"status":"轮换池","note":"剪刀式拉背器械，按挂片剪刀拉背机理解；与反手下拉同属垂直拉，可作 4—6 周周期替换"},
@@ -211,7 +211,7 @@ const EX_PPL = [
   { day: 'mon', key: 'mon-3', name: '坐姿推胸', kind: '固定器械', pattern: '水平推', target: '3×10—15', sets: 3, repMin: 10, repMax: 15, rir: '1', restSec: 120, cue: '把手与胸中段同高，沉肩后推，顶峰不锁死' },
   { day: 'mon', key: 'mon-2', name: '哑铃坐姿推举', kind: '自由重量', pattern: '垂直推', target: '3×8—12', sets: 3, repMin: 8, repMax: 12, rir: '1—2', restSec: 120, cue: '排在水平推之后，肩前束已预疲劳，重量按当日状态调整；肘不过度外展，肩胛稳定' },
   { day: 'mon', key: 'mon-4', name: '龙门架绳索夹胸', kind: '固定器械', pattern: '胸水平内收', target: '3×12—15', sets: 3, repMin: 12, repMax: 15, rir: '0—1', restSec: 75, cue: '离心2—3秒，底部拉长位不泄力；蝴蝶机可作周期替换' },
-  { day: 'mon', key: 'mon-5', name: '哑铃侧平举', kind: '自由重量', pattern: '肩外展', target: '3×12—20', sets: 3, repMin: 12, repMax: 20, rir: '0—1', restSec: 75, cue: '小重量高次数，肘微屈，不耸肩；与周五合计 6 组/周补中束' },
+  { day: 'mon', key: 'mon-5', name: '哑铃侧平举', kind: '自由重量', pattern: '肩外展', target: '4×12—20', sets: 4, repMin: 12, repMax: 20, rir: '0—1', restSec: 75, cue: '小重量高次数，肘微屈，不耸肩；中束每周练 3 次（一/三/五）合计 11 组' },
   /* 三头直接组：卧推/推胸/推举只能间接带到三头，长头在推类动作里几乎全程缩短，
      拉长位收缩不足。补 2 组下压放在收尾，就是补这个缺口，不去抢主项容量。 */
   { day: 'mon', key: 'mon-6', name: '龙门架绳索下压', kind: '龙门架', pattern: '肘伸', target: '2×10—15', sets: 2, repMin: 10, repMax: 15, rir: '0—1', restSec: 75, cue: '三头直接容量，收尾做；肘夹紧不晃、顶端不锁死，离心 2 秒；2 组/周，不追重量' },
@@ -230,10 +230,11 @@ const EX_PPL = [
   { day: 'wed', key: 'wed-5', name: '腿屈伸', kind: '固定器械', pattern: '膝伸', target: '3×12—15', sets: 3, repMin: 12, repMax: 15, rir: '0—1', restSec: 75, cue: '股四孤立收尾，底部完整伸展、顶端不锁死；补足股四周容量（现约 13 组/周）；与深蹲/哈克形成复合+孤立组合' },
   { day: 'wed', key: 'wed-3', name: '罗马尼亚硬拉固定器械', kind: '固定器械', pattern: '髋铰链', target: '3×8—12', sets: 3, repMin: 8, repMax: 12, rir: '1—2', restSec: 120, cue: '髋铰链，腘绳肌拉长位控制；哑铃/杠铃 RDL 可作周期替换' },
   { day: 'wed', key: 'wed-4', name: '腿弯举', kind: '固定器械', pattern: '膝屈', target: '3×10—15', sets: 3, repMin: 10, repMax: 15, rir: '0—1', restSec: 75, cue: '离心控制，避免弹震' },
+  { day: 'wed', key: 'wed-6', name: '哑铃侧平举', kind: '自由重量', pattern: '肩外展', target: '3×12—20', sets: 3, repMin: 12, repMax: 20, rir: '0—1', restSec: 75, cue: '腿日收尾补中束，与腿完全不抢力；小重量高次数、不耸肩' },
 
   { day: 'fri', key: 'fri-1', name: '塔式推胸', kind: '固定器械', pattern: '水平推', target: '3×10—15', sets: 3, repMin: 10, repMax: 15, rir: '1', restSec: 120, cue: '固定 4—6 周；下斜推胸、上斜卧推架为轮换池，上胸薄弱优先用上斜' },
   { day: 'fri', key: 'fri-2', name: '挂片坐姿划船', kind: '固定器械', pattern: '水平拉', target: '3×8—12', sets: 3, repMin: 8, repMax: 12, rir: '1—2', restSec: 120, cue: '补水平拉容量；挂片俯身划船可作周期替换' },
-  { day: 'fri', key: 'fri-3', name: '哑铃侧平举', kind: '自由重量', pattern: '肩外展', target: '3×12—20', sets: 3, repMin: 12, repMax: 20, rir: '0—1', restSec: 75, cue: '小重量高次数，肘微屈，不耸肩' },
+  { day: 'fri', key: 'fri-3', name: '哑铃侧平举', kind: '自由重量', pattern: '肩外展', target: '4×12—20', sets: 4, repMin: 12, repMax: 20, rir: '0—1', restSec: 75, cue: '小重量高次数，肘微屈，不耸肩；本周第 2 次中束刺激，状态差时先减组不降重' },
   { day: 'fri', key: 'fri-4', name: '蝴蝶机反向飞鸟', kind: '固定器械', pattern: '肩水平外展', target: '3×15—20', sets: 3, repMin: 15, repMax: 20, rir: '0—1', restSec: 75, cue: '后束和肩袖，低疲劳收尾；与周二龙门架面拉错开刺激' },
   /* 核心放周五：这天容量最轻（12 组）、无大重量下肢，2 组卷腹不干扰任何主项。
      放周六下肢日会和深蹲/倒蹬的腹压恢复叠加，也最容易被练完腿直接跳过。 */
@@ -366,7 +367,7 @@ function syncPlan() {
 const RULES = [
   ['渐进负荷', '双进阶看第一组（最重组）：第一组能干净做到次数上限、且还有 1—2 次余力（RIR 1—2），下次就加重，次数回落下限继续加次数；后面组因疲劳掉次数属正常，不影响判断。加多少由本健身房器械决定：杠铃最小片 2.5 kg/片，所以总重只能按 5 kg 一档走（每边各加一片 2.5）；哑铃单只从 5 kg 起、每档 2.5 kg，只能换到下一档；片垛器械插销一档 2.5 kg。低于次数下限时反向降一档，不硬顶。'],
   ['RIR', '大肌群复合动作RIR 1—2；器械孤立动作最后一组可到RIR 0—1，不必每组力竭'],
-  ['单次容量', '大肌群每次约12—16组有效组；小肌群（中束 / 后束 / 手臂 / 小腿 / 腹）按直接组另算，每周 2—5 组即有效，不必凑到 10 组；全周每肌群 10—14 组是上限参考，不是最低要求'],
+  ['单次容量', '大肌群每次约12—16组有效组；小肌群（中束 / 后束 / 手臂 / 小腿 / 腹）按直接组另算：中束、后束每周 6—12 组有效，手臂 / 小腿 / 腹 2—6 组即可。全周每肌群超过 14—16 组后边际明显递减，10—14 组是常见上限参考，不是最低要求'],
   ['动作顺序', '自由重量/复合动作在前，固定器械/孤立动作在后；弱项可放当天第一个'],
   ['离心控制', '2—3秒离心，底部拉长位不放松，不甩不弹'],
   ['组间休息', '自由重量复合主项 2—3 分钟；一般复合/固定器械 90—120 秒；孤立动作 60—90 秒。休息不足会压低下一组次数，让双进阶判断失真'],
@@ -374,7 +375,7 @@ const RULES = [
   ['动作固定周期', '全部动作已按现有器械固定为单一动作，原「/」二选一移入「器械核对」的轮换池；每 4—6 周轮换一次，换后重新建立重量记录'],
   ['器械富余取舍', '同类器械只选一台跑满 4—6 周；坐姿推腿、腿屈伸、腿内收外展一体机、4 台推肩、蝴蝶机 2 台、史密斯等均属轮换池，不因器械多就堆组数，每肌群仍守 10—14 组/周'],
   ['一键替换', '【新增】点卡片右上角 ⇄ 从器械库一键换动作：优先选同动作模式（水平推 / 垂直拉 / 膝主导 / 髋铰链 …），才不会改变该位置承担的肌群与容量。替换只改动作名、类型标签和建议组间休息，组数 × 次数、RIR、顺序一律不动'],
-  ['肩部平衡', '推类复合动作已给前束大量间接容量，中束/后束每周各补约 6 组直接组（侧平举、面拉/反向飞鸟），对冲圆肩倾向'],
+  ['肩部平衡', '推类复合动作已给前束大量间接容量，中束、后束每周要补直接组：中束 11 组（一 4 / 三 3 / 五 4）、后束 6 组（面拉 + 反向飞鸟），对冲圆肩倾向'],
   ['手臂', '推 / 拉日的卧推、推胸、划船、下拉能维持二头三头，但屈肘与伸肘的负荷大部分被胸背分担，只靠复合动作不足以继续增围度。模板已在周一收尾加 2 组绳索下压、周二收尾加 2 组哑铃弯举。若以手臂为优先目标：把周五的侧平举减 1 组，换成 2 组弯举或臂屈伸，手臂直接组控制在 4—6 组/周，再多会拖累当天主项'],
   ['容量周期化', '按 4 周一个周期自动推进：第 1 周基础组数，第 2 / 3 周给当天前 1—2 个复合动作各 +1 组（周容量 80 → 85 → 90），第 4 周自动减到 ×0.7。加量只加复合动作——孤立动作加组的边际贡献小，却同样占恢复预算。周期位置按「连续练了几周」自动算，停练两周会回到第 1 周重新累积，不需要手动开周期'],
   ['减量周', '第 4 周自动减量（组数 ×0.7、重量维持）。也可以手动提前：主项连续 2 周没刷新 e1RM 就减，别硬顶到第 4 周；反之第 3 周还在创 PR，可以顺延一周把这一波吃完'],
@@ -748,9 +749,12 @@ function trainedDayMismatchHTML() {
    v1 = 周一第 2/3 位互换（胸的两个水平推连做，肩推后移）；
    v2 = 模板补齐三头 / 二头 / 核心三个直接组动作（mon-6 绳索下压、tue-6 哑铃弯举、
         fri-5 坐姿卷腹），并把提踵从 3 组加到 5 组。补的是复合动作带不到的那部分容量。
+   v3 = 缺项按 key 逐个补（自定义过的用户也能拿到 mon-6 / tue-6 / fri-5 与五分化的核心）。
+   v4 = 肩中束加量：周一 / 周五哑铃侧平举 3→4 组，周三腿日新增 3 组侧平举，
+        中束 6→11 组/周（3 次/周）。侧平举是单关节小肌群，靠频率而不是单次堆组涨量。
    key 与动作的绑定永久不变，只调整数组顺序 / 增补位置，历史记录 / 上次重量 / 备注才不会错位。
    已保存过 plans 的老数据靠一次性迁移升级；迁移后打标记，用户之后再手动调顺序不会被反复覆盖。 */
-const PLAN_ORDER_REV = 3;
+const PLAN_ORDER_REV = 4;
 /* v1 时代的 24 个动作位。只有「一个不少、一个不多、且没被替换过」才认定仍是纯模板，
    可以整体换成新模板；用户删过、加过、换过动作就一律不动他的计划，尊重自定义。 */
 const LEGACY_PPL_KEYS = ['mon-1', 'mon-2', 'mon-3', 'mon-4', 'mon-5', 'tue-1', 'tue-2', 'tue-3', 'tue-4', 'tue-5', 'wed-1', 'wed-2', 'wed-3', 'wed-4', 'wed-5', 'fri-1', 'fri-2', 'fri-3', 'fri-4', 'sat-1', 'sat-2', 'sat-3', 'sat-4', 'sat-5'];
@@ -780,6 +784,27 @@ function ensureMinorAdditions(planObj, templateEx, keys) {
   });
   return add.length ? Object.assign({}, planObj, { ex: planObj.ex.concat(add) }) : planObj;
 }
+/* v4：肩中束加量。周一 / 周五的哑铃侧平举 3→4 组，周三腿日新增 3 组，
+   中束从 6 组/周提到 11 组/周。只有用户自己在 overrides 里明确设过组数才跳过，
+   其余按模板升级；cue 里写着周合计，所以文案一并更新，避免说明与数据对不上。 */
+const SHOULDER_UPGRADE = {
+  'mon-5': { sets: 4, target: '4×12—20', cue: '小重量高次数，肘微屈，不耸肩；中束每周练 3 次（一/三/五）合计 11 组' },
+  'fri-3': { sets: 4, target: '4×12—20', cue: '小重量高次数，肘微屈，不耸肩；本周第 2 次中束刺激，状态差时先减组不降重' },
+};
+function upgradeShoulderSets(planObj, overrides) {
+  if (!planObj || !Array.isArray(planObj.ex)) return planObj;
+  let changed = false;
+  const ex = planObj.ex.map(function (e) {
+    const t = (e && e.key) ? SHOULDER_UPGRADE[e.key] : null;
+    if (!t) return e;
+    const ov = overrides && overrides[e.key];
+    if (ov && typeof ov.sets === 'number') return e;   // 用户自己定过组数，尊重
+    if (Number(e.sets) === t.sets && e.target === t.target && e.cue === t.cue) return e;
+    changed = true;
+    return Object.assign({}, e, { sets: t.sets, target: t.target, cue: t.cue });
+  });
+  return changed ? Object.assign({}, planObj, { ex: ex }) : planObj;
+}
 function migratePlanOrder(plans, rev, overrides, slotModes) {
   const src = (plans && typeof plans === 'object') ? plans : {};
   const out = {};
@@ -807,6 +832,12 @@ function migratePlanOrder(plans, rev, overrides, slotModes) {
   /* 五分化 core：原模板整周没有核心，v3 起补 arms-6 */
   if (out.five && Array.isArray(out.five.ex)) {
     out.five = ensureMinorAdditions(out.five, EX_FIVE, ['arms-6']);
+  }
+  /* v4：中束加量 —— 周三腿日补 wed-6（3 组），周一 / 周五侧平举升到 4 组。
+     只补缺、只升级没被手动改过组数的动作，周合计 6→11 组。 */
+  if (rev < 4 && out.ppl && Array.isArray(out.ppl.ex)) {
+    out.ppl = ensureMinorAdditions(out.ppl, EX_PPL, ['wed-6']);
+    out.ppl = upgradeShoulderSets(out.ppl, overrides);
   }
   return out;
 }
