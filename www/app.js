@@ -2105,7 +2105,7 @@ function garminRunSync(manual) {
       else {
         const why = String(rs.__detail || '').slice(0, 120);
         fail(nativeFetchAvailable()
-          ? '同步失败：网络不可用（' + (why || '检查手机网络后重试') + '）'
+          ? '同步失败：网络不可用（检查手机网络后重试）' + (why ? '｜' + why : '')
           : '同步失败：网络不可用（网页版受跨域限制，请在 App 内使用）', manual);
       }
       return;
@@ -2114,7 +2114,7 @@ function garminRunSync(manual) {
     if (!sum.status && !hrv.status && !slp.status) {
       const why = [sum, hrv, slp].map(function (r) { return (r && r.err) ? String(r.err) : ''; }).filter(Boolean)[0] || '';
       fail(nativeFetchAvailable()
-        ? '同步失败：连不上佳明（' + (why ? why.slice(0, 120) : '检查手机网络后重试') + '）'
+        ? '同步失败：连不上佳明（检查手机网络后重试）' + (why ? '｜' + why.slice(0, 120) : '')
         : '同步失败：连不上佳明（检查网络；网页版受跨域限制，请用 App）', manual);
       return;
     }
