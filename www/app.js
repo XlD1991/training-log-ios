@@ -2283,42 +2283,161 @@ function recoveryDeloadBannerHTML() {
     '<button type="button" class="btn sec" data-act="deload-skip">本周不减</button></div></div>';
 }
 function recoveryTrendHTML() {
-  /* 近 30 天身体电量 / 睡眠得分折线 + 过度训练预警
-     v60：横轴按真实日期等比例铺开（不再按点数均分），并接收佳明回补的历史点；缺测的日子自然留白 */
-  const cutoff = todayStr(new Date(new Date(ui.today + 'T00:00:00').getTime() - 30 * 86400000));
-  const pts = Object.keys(state.recovery || {}).filter(k => k >= cutoff && k <= ui.today).sort();
-  const batt = pts.map(k => ({ d: k, v: Number(state.recovery[k].battery) })).filter(x => x.v > 0);
-  const sleep = pts.map(k => ({ d: k, v: Number(state.recovery[k].sleep) })).filter(x => x.v > 0);
-  if (batt.length < 2 && sleep.length < 2) return '';
-  const W = 280, H = 120, pad = 18;
-  const t0 = new Date(cutoff + 'T00:00:00').getTime(), t1 = new Date(ui.today + 'T00:00:00').getTime();
-  const xOf = d => pad + (new Date(d + 'T00:00:00').getTime() - t0) / ((t1 - t0) || 1) * (W - 2 * pad);
-  function line(arr, color) {
-    if (arr.length < 2) return '';
-    const xs = arr.map(x => xOf(x.d));
-    const vals = arr.map(x => x.v);
-    const min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
-    const span = (max - min) || 1;
-    const ys = vals.map(v => H - pad - (v - min) / span * (H - 2 * pad));
-    const p = xs.map((x, i) => x.toFixed(1) + ',' + ys[i].toFixed(1)).join(' ');
-    return '<polyline points="' + p + '" fill="none" stroke="' + color + '" stroke-width="2"/>' +
-      xs.map((x, i) => '<circle cx="' + x.toFixed(1) + '" cy="' + ys[i].toFixed(1) + '" r="2.4" fill="' + color + '"/>').join('');
+  /* v61：恢复趋势细化（沿用 docs/previews/recovery-trend-v61-preview.html 的方案）
+     - 身体电量 / 睡眠得分共用一套自适应纵轴（上下留 4 分余量、取整到 10，跨度不足 30 分补足；网格 10/20 一档）
+     - 横轴固定近 30 天（含今天）按真实日期等比例铺开；相邻有效点相隔 ≥3 天处断线留白，不画假直线
+     - 顶部两指标卡：最新值 + 7 日均 + 较前 7 日 ↑/↓；末点加粗 + 数值胶囊（两点相近时上下错开）
+     - 过度训练预警沿用 v60 逻辑 */
+  const C = { batt: '#E8973A', sleep: '#3B6FE0', grid: '#EDF1F7', axis: '#E3E9F2', tick: '#9AA7B8' };
+  const N = 30, DAY = 86400000;
+  const m1 = new Date(ui.today + 'T00:00:00');
+  const base = m1.getTime();
+  const pad2 = n => (n < 10 ? '0' + n : '' + n);
+  const dates = [];
+  for (let i = 0; i < N; i++) {
+    const d = new Date(base - (N - 1 - i) * DAY);
+    dates.push({ iso: todayStr(d), key: (d.getMonth() + 1) + '-' + pad2(d.getDate()) });
   }
+  const series = field => dates.map((dt, i) => {
+    const r = (state.recovery || {})[dt.iso];
+    const v = r ? Number(r[field]) : NaN;
+    return { i: i, d: dt, v: (isFinite(v) && v > 0) ? v : null };
+  });
+  const S_BATT = series('battery'), S_SLEEP = series('sleep');
+  const vals = s => s.filter(p => p.v !== null);
+  const vB = vals(S_BATT), vS = vals(S_SLEEP);
+  if (vB.length < 2 && vS.length < 2) return '';
+  const avg = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0;
+  const round1 = x => Math.round(x * 10) / 10;
+  const lastOf = a => a.length ? a[a.length - 1] : null;
+  const bLast = lastOf(vB), sLast = lastOf(vS);
+  const last7 = a => a.slice(-7).map(p => p.v);
+  const prev7 = a => a.slice(Math.max(0, a.length - 14), Math.max(0, a.length - 7)).map(p => p.v);
+  const deltaHTML = (cur, prev) => {
+    if (!prev.length) return '<span class="tr-flat">—</span>';
+    const d = round1(cur - prev);
+    if (Math.abs(d) < 0.5) return '<span class="tr-flat">→ 持平</span>';
+    return d > 0 ? '<span class="tr-up">↑ ' + Math.abs(d) + '</span>' : '<span class="tr-down">↓ ' + Math.abs(d) + '</span>';
+  };
+  /* 自适应纵轴 */
+  const all = vB.concat(vS).map(p => p.v);
+  const mn = Math.min.apply(null, all), mx = Math.max.apply(null, all);
+  let lo = Math.max(0, Math.floor((mn - 4) / 10) * 10);
+  let hi = Math.min(100, Math.ceil((mx + 4) / 10) * 10);
+  if (mx > hi) hi = Math.ceil(mx / 10) * 10;
+  if (hi - lo < 30) { hi = Math.min(100, lo + 30); if (hi - lo < 30) lo = Math.max(0, hi - 30); }
+  const step = (hi - lo) <= 40 ? 10 : 20;
+
+  const W = 336, H = 208, padL = 30, padR = 12, padT = 16, padB = 26;
+  const x0 = padL, x1 = W - padR, yTop = padT, yBot = H - padB;
+  const xOf = i => x0 + i / (N - 1) * (x1 - x0);
+  const yOf = v => yBot - (v - lo) / (hi - lo) * (yBot - yTop);
+
+  const out = [];
+  out.push('<svg class="tr-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="近 30 天恢复趋势">');
+  out.push('<defs>' +
+    '<linearGradient id="trGradB" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + C.batt + '" stop-opacity=".20"/><stop offset="1" stop-color="' + C.batt + '" stop-opacity="0"/></linearGradient>' +
+    '<linearGradient id="trGradS" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="' + C.sleep + '" stop-opacity=".18"/><stop offset="1" stop-color="' + C.sleep + '" stop-opacity="0"/></linearGradient>' +
+    '</defs>');
+  /* 横向网格 + 纵轴刻度 */
+  for (let t = Math.ceil(lo / step) * step; t <= hi; t += step) {
+    const y = yOf(t);
+    out.push('<line x1="' + x0 + '" y1="' + y.toFixed(1) + '" x2="' + x1 + '" y2="' + y.toFixed(1) + '" stroke="' + C.grid + '" stroke-width="1"/>');
+    out.push('<text x="' + (x0 - 6) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end" font-size="9" fill="' + C.tick + '">' + t + '</text>');
+  }
+  /* 今日竖线 */
+  out.push('<line x1="' + x1 + '" y1="' + yTop + '" x2="' + x1 + '" y2="' + yBot + '" stroke="' + C.axis + '" stroke-width="1" stroke-dasharray="2 3"/>');
+  /* 横轴日期：0 / 10 / 20 / 今天 */
+  [0, 10, 20, N - 1].forEach(i => {
+    const xx = xOf(i);
+    const anchor = i === 0 ? 'start' : i === N - 1 ? 'end' : 'middle';
+    const label = i === N - 1 ? '今天 ' + dates[i].key : dates[i].key;
+    out.push('<text x="' + xx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="' + anchor + '" font-size="9" fill="' + C.tick + '">' + label + '</text>');
+  });
+  /* 连续段：相邻有效点相隔 ≥3 天视为断线（中间至少空 2 天） */
+  const segments = a => {
+    const segs = []; let cur = [];
+    a.forEach(p => {
+      if (cur.length && p.i - cur[cur.length - 1].i >= 3) { segs.push(cur); cur = []; }
+      cur.push(p);
+    });
+    if (cur.length) segs.push(cur);
+    return segs;
+  };
+  const drawSeries = (a, color, gid) => {
+    const last = lastOf(a);
+    segments(a).forEach(seg => {
+      const pts = seg.map(p => [xOf(p.i), yOf(p.v)]);
+      if (pts.length >= 2) {
+        let area = 'M' + pts[0][0].toFixed(1) + ',' + yBot.toFixed(1);
+        pts.forEach(q => { area += ' L' + q[0].toFixed(1) + ',' + q[1].toFixed(1); });
+        area += ' L' + pts[pts.length - 1][0].toFixed(1) + ',' + yBot.toFixed(1) + ' Z';
+        out.push('<path d="' + area + '" fill="url(#' + gid + ')"/>');
+        out.push('<polyline points="' + pts.map(q => q[0].toFixed(1) + ',' + q[1].toFixed(1)).join(' ') +
+          '" fill="none" stroke="' + color + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>');
+      }
+      seg.forEach(p => {
+        if (p === last) return;
+        out.push('<circle cx="' + xOf(p.i).toFixed(1) + '" cy="' + yOf(p.v).toFixed(1) + '" r="2" fill="#fff" stroke="' + color + '" stroke-width="1.5"/>');
+      });
+    });
+  };
+  drawSeries(vB, C.batt, 'trGradB');
+  drawSeries(vS, C.sleep, 'trGradS');
+  /* 末点强调 + 数值胶囊（两系列末点相近时上下错开避免重叠） */
+  const pill = (p, color, above) => {
+    if (!p) return;
+    const px = xOf(p.i), py = yOf(p.v);
+    out.push('<circle cx="' + px.toFixed(1) + '" cy="' + py.toFixed(1) + '" r="4.2" fill="#fff" stroke="' + color + '" stroke-width="2.4"/>');
+    const text = String(p.v);
+    const w = text.length >= 2 ? 22 : 16, h = 15;
+    const bx = Math.min(x1 - w, Math.max(x0, px - w + 2));
+    let by = above ? py - 23 : py + 8;
+    if (by < 2) by = py + 8;
+    if (by + h > yBot + 4) by = py - 23;
+    out.push('<rect x="' + bx.toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + w + '" height="' + h + '" rx="7.5" fill="' + color + '"/>');
+    out.push('<text x="' + (bx + w / 2).toFixed(1) + '" y="' + (by + 10.6).toFixed(1) + '" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fff">' + text + '</text>');
+  };
+  if (bLast && sLast) {
+    const yB = yOf(bLast.v), yS = yOf(sLast.v);
+    const collide = Math.abs(yB - yS) < 26;
+    pill(bLast, C.batt, collide ? yB <= yS : true);
+    pill(sLast, C.sleep, collide ? yB > yS : false);
+  } else {
+    pill(bLast, C.batt, true);
+    pill(sLast, C.sleep, false);
+  }
+  out.push('</svg>');
+
+  const chip = (label, color, last, arr) => {
+    const a7 = last7(arr), p7 = prev7(arr);
+    const now = round1(avg(a7));
+    const line = arr.length
+      ? '7 日均 ' + now.toFixed(0) + (p7.length ? ' · 较前 7 日 ' + deltaHTML(now, avg(p7)) : '')
+      : '近 30 天暂无记录';
+    return '<div class="tr-chip"><div class="tr-l1"><span class="tr-dot" style="background:' + color + '"></span>' + label +
+      '<span class="tr-last">' + (last ? last.v : '—') + '</span></div>' +
+      '<div class="tr-l3">' + line + '</div></div>';
+  };
   /* 过度训练预警：近 2 周训练量比前 2 周 +20% 且 近 7 天身体电量均值比前 7 天低 ≥10 */
   let warn = '';
-  const m1 = new Date(ui.today + 'T00:00:00');
-  const thisWk = mondayOf(m1), lastWk = mondayOf(new Date(m1.getTime() - 7 * 86400000)), p2 = mondayOf(new Date(m1.getTime() - 14 * 86400000)), p3 = mondayOf(new Date(m1.getTime() - 21 * 86400000));
+  const thisWk = mondayOf(m1), lastWk = mondayOf(new Date(base - 7 * DAY)), p2 = mondayOf(new Date(base - 14 * DAY)), p3 = mondayOf(new Date(base - 21 * DAY));
   const vNow = weekCount(state.records, lastWk) + weekCount(state.records, thisWk);
   const vPrev = weekCount(state.records, p3) + weekCount(state.records, p2);
-  const bNow = batt.filter(x => x.d >= todayStr(new Date(m1.getTime() - 7 * 86400000))).map(x => x.v);
-  const bPrev = batt.filter(x => x.d < todayStr(new Date(m1.getTime() - 7 * 86400000)) && x.d >= todayStr(new Date(m1.getTime() - 14 * 86400000))).map(x => x.v);
+  const cut7 = todayStr(new Date(base - 7 * DAY)), cut14 = todayStr(new Date(base - 14 * DAY));
+  const bNow = vB.filter(p => p.d.iso >= cut7).map(p => p.v);
+  const bPrev = vB.filter(p => p.d.iso < cut7 && p.d.iso >= cut14).map(p => p.v);
   if (vPrev > 0 && vNow >= vPrev * 1.2 && bNow.length >= 2 && bPrev.length >= 2) {
-    const avg = a => a.reduce((s, x) => s + x, 0) / a.length;
     if (avg(bNow) <= avg(bPrev) - 10) warn = '<div class="rec-warn">⚠ 训练量上涨且身体电量走低 —— 典型的恢复不足信号，建议安排减量周。</div>';
   }
-  return '<div class="stat-card"><div class="stat-h">恢复趋势（近 30 天 · 手动 + 佳明）<span class="rec-legend"><i style="background:#E8973A"></i>身体电量 <i style="background:#3B6FE0"></i>睡眠得分</span></div>' +
-    (batt.length + sleep.length < 2 ? '<div class="empty">再打卡几天就能看到曲线</div>' :
-      '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '">' + line(batt, '#E8973A') + line(sleep, '#3B6FE0') + '</svg>') + warn + '</div>';
+  return '<div class="stat-card">' +
+    '<div class="tr-head"><b>恢复趋势</b><span>近 30 天 · 手动 + 佳明</span></div>' +
+    '<div class="tr-chips">' + chip('身体电量', C.batt, bLast, vB) + chip('睡眠得分', C.sleep, sLast, vS) + '</div>' +
+    out.join('') +
+    '<div class="tr-foot"><div class="tr-keys">' +
+      '<span><i style="background:' + C.batt + '"></i>身体电量</span>' +
+      '<span><i style="background:' + C.sleep + '"></i>睡眠得分</span>' +
+    '</div><span>两指标共用纵轴（分）</span></div>' + warn + '</div>';
 }
 
 /* ================= ④ 超级组配对 ================= */
@@ -3340,7 +3459,7 @@ function closeMore() {
    现在只让 SW 检查更新 + 带时间戳重载（保留 sharecode 参数）绕开两层缓存；
    新版本由 SW 自身的 activate 正常淘汰旧 Cache，无需前端强删。
    重载前先写一份独立安全快照，即便极端情况下数据异常也能从「备份」页一键恢复。 */
-const APP_VERSION = 'v60';
+const APP_VERSION = 'v61';
 function appRefreshURL(base) {
   const src = base || (typeof window !== 'undefined' && window.location ? window.location.href : '');
   try {

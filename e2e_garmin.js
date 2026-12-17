@@ -398,6 +398,15 @@
     var chart = recoveryTrendHTML();
     ok(chart.indexOf('<svg') >= 0, '回补后恢复趋势图能画出曲线');
     ok((chart.match(/<circle/g) || []).length >= 58, '恢复趋势图覆盖近 30 天：圆点数 ' + (chart.match(/<circle/g) || []).length);
+    /* v61 恢复趋势细化：指标卡 / 今日刻度 / 缺测断线 */
+    ok(chart.indexOf('tr-head') >= 0 && chart.indexOf('tr-chip') >= 0, 'v61 恢复趋势含标题与两指标卡');
+    ok(chart.indexOf('今天 ') >= 0, 'v61 横轴标出今天');
+    ok(chart.indexOf('7 日均') >= 0, 'v61 指标卡显示 7 日均');
+    eq((chart.match(/<polyline/g) || []).length, 2, 'v61 连续 30 天画 2 条折线');
+    delete state.recovery[garminDateMinus(TD, 5)];
+    delete state.recovery[garminDateMinus(TD, 6)];
+    var chartGap = recoveryTrendHTML();
+    eq((chartGap.match(/<polyline/g) || []).length, 4, 'v61 连续缺测 2 天处断线（两条线各分 2 段）');
     var c1 = FAKE.calls.length;
     cs('[data-act="garmin-sync"]', '再次同步');
     await waitIdle();
