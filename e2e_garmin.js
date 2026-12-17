@@ -28,7 +28,7 @@
   }
   function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
   async function waitIdle() {
-    for (var i = 0; i < 60; i++) {
+    for (var i = 0; i < 3000; i++) {
       if (!garminSyncState.busy) break;
       await wait(10);
     }
@@ -79,6 +79,8 @@
   }
   function baseline() {
     localStorage.removeItem('tl_garmin_sync_v1');
+    /* 默认把 histDone 置 true，让 G2–G10 只验证当天同步；历史回补由 G11/G12 单独覆盖 */
+    garminCfgSave({ key: '', region: 'cn', lastSync: 0, lastTryDate: '', lastResult: '', histDone: true, histAt: 0 });
     state.recovery = {};
     garminSyncState.busy = false;
     ui.today = TD; ui.day = WK; ui.tab = 'today'; ui.offDay = false; ui.reviewDate = ''; ui.recOpen = true;
@@ -356,6 +358,77 @@
       try { delete window.__TL_NATIVE__; } catch (e) { window.__TL_NATIVE__ = undefined; }
       garminSyncState.busy = false;
     }
+  });
+
+  /* ============ G11 首次连接补齐近 30 天历史（只补空白，不覆盖手填） ============ */
+  sec('G11 历史回补', async function () {
+    baseline();
+    localStorage.removeItem('tl_garmin_sync_v1');
+    garminCfgSave({ key: KEY, region: 'cn', lastSync: 0, lastTryDate: '', lastResult: '', histDone: false, histAt: 0 });
+    state.recovery = {};
+    var d1 = garminDateMinus(TD, 1), d3 = garminDateMinus(TD, 3), d30 = garminDateMinus(TD, 30);
+    state.recovery[d1] = { battery: 33, recTime: 12 };
+    save();
+    FAKE.calls = [];
+    FAKE.handler = goodHandler({
+      summary: function () { return resp(200, { restingHeartRate: 50, bodyBatteryAtWakeTime: 60, bodyBatteryMostRecentValue: 40 }); },
+      hrv: function () { return resp(200, { hrvSummary: { lastNightAvg: 55, status: 'BALANCED' } }); },
+      sleep: function (url) {
+        var m = /date=([\d-]+)/.exec(url); var d = m ? m[1] : TD;
+        return resp(200, { calendarDate: d, sleepScores: { overall: { value: 72 } } });
+      },
+    });
+    cs('[data-act="garmin-sync"]', '首次同步触发回补');
+    await waitIdle();
+    eq(FAKE.calls.length, 4 + 30 * 3, '同步 = 当天 4 个请求 + 30 天 × 3 个历史请求');
+    ok(FAKE.calls.some(function (c) { return c.url.indexOf('usersummary-service/usersummary/daily?calendarDate=' + d1) >= 0; }), '历史日摘要按日期请求');
+    ok(FAKE.calls.some(function (c) { return c.url.indexOf('/hrv-service/hrv/' + d30) >= 0; }), '历史 HRV 按日期请求');
+    ok(FAKE.calls.some(function (c) { return c.url.indexOf('/sleep-service/sleep/dailySleep?date=' + d30) >= 0; }), '历史睡眠按日期请求');
+    eq(((state.recovery || {})[d1] || {}).battery, 33, '手填的身体电量不被历史覆盖');
+    eq(((state.recovery || {})[d1] || {}).recTime, 12, '手填的恢复时间保留');
+    eq(((state.recovery || {})[d1] || {}).hrv, 55, '该天空白的 HRV 由历史补上');
+    eq(((state.recovery || {})[d3] || {}).sleep, 72, '空白历史日补上睡眠得分');
+    eq(((state.recovery || {})[d3] || {}).battery, 60, '空白历史日补上身体电量');
+    eq(((state.recovery || {})[d30] || {}).rhr, 50, '第 30 天也补到');
+    eq(((state.recovery || {})[TD] || {}).hrv, 55, '当天照常写入');
+    ok(garminCfgLoad().histDone === true, '回补完成后 histDone=true');
+    ok(garminCfgLoad().histAt > 0, '记录 histAt');
+    ok(!garminSyncState.busy, '回补完成后不忙');
+    ok(txt().indexOf('补齐近 30 天历史') >= 0, '提示补齐历史天数');
+    var chart = recoveryTrendHTML();
+    ok(chart.indexOf('<svg') >= 0, '回补后恢复趋势图能画出曲线');
+    ok((chart.match(/<circle/g) || []).length >= 58, '恢复趋势图覆盖近 30 天：圆点数 ' + (chart.match(/<circle/g) || []).length);
+    var c1 = FAKE.calls.length;
+    cs('[data-act="garmin-sync"]', '再次同步');
+    await waitIdle();
+    eq(FAKE.calls.length - c1, 4, 'histDone 后再次同步只拉当天 4 个请求');
+  });
+
+  /* ============ G12 历史回补遇限流：中止且不标记完成 ============ */
+  sec('G12 回补遇限流中止', async function () {
+    baseline();
+    localStorage.removeItem('tl_garmin_sync_v1');
+    garminCfgSave({ key: KEY, region: 'cn', lastSync: 0, lastTryDate: '', lastResult: '', histDone: false, histAt: 0 });
+    state.recovery = {};
+    FAKE.calls = [];
+    var histReq = 0;
+    FAKE.handler = goodHandler({
+      summary: function (url) {
+        if (url.indexOf('calendarDate=' + TD) >= 0) return resp(200, { restingHeartRate: 51, bodyBatteryAtWakeTime: 68 });
+        histReq++;
+        if (histReq > 2) return { status: 429, body: '' };
+        return resp(200, { restingHeartRate: 50, bodyBatteryAtWakeTime: 60 });
+      },
+      hrv: function () { return { status: 204, body: '' }; },
+      sleep: function () { return { status: 204, body: '' }; },
+    });
+    cs('[data-act="garmin-sync"]', '限流场景同步');
+    await waitIdle();
+    ok(!garminSyncState.busy, '限流后不卡在同步中');
+    eq(garminCfgLoad().histDone, false, '没补完不标记 histDone');
+    eq(((state.recovery || {})[TD] || {}).battery, 68, '当天的数据仍然写入');
+    ok(FAKE.calls.length < 4 + 30 * 3, '限流后提前中止，不把 90 个请求打满');
+    ok(txt().indexOf('历史没补完') >= 0, '提示历史没补完');
   });
 
   for (var i = 0; i < TESTS.length; i++) {

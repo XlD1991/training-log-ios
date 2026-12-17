@@ -1878,6 +1878,8 @@ function recSummaryText(open) {
    静息心率（restingHeartRate）。恢复时间 / 训练准备程度不在个人 API 内，仍手填或留空。
    Key 只存本机 localStorage（GARMIN_SYNC_STORE），不进 state、不进备份、不进云同步。 */
 const GARMIN_SYNC_STORE = 'tl_garmin_sync_v1';
+/* v60：首次连上后回补近 30 天历史（与「恢复趋势」的 30 天窗口一致），只填空白项、不覆盖手填 */
+const GARMIN_HIST_DAYS = 30;
 const GARMIN_API_HOSTS = {
   cn: 'https://personal.connectapi.garmin.cn',
   global: 'https://personal.connectapi.garmin.com',
@@ -1895,10 +1897,12 @@ function garminCfgLoad() {
         lastSync: Number(o.lastSync) || 0,
         lastTryDate: typeof o.lastTryDate === 'string' ? o.lastTryDate : '',
         lastResult: typeof o.lastResult === 'string' ? o.lastResult : '',
+        histDone: !!o.histDone,
+        histAt: Number(o.histAt) || 0,
       };
     }
   } catch (e) {}
-  return { key: '', region: 'cn', lastSync: 0, lastTryDate: '', lastResult: '' };
+  return { key: '', region: 'cn', lastSync: 0, lastTryDate: '', lastResult: '', histDone: false, histAt: 0 };
 }
 function garminCfgSave(cfg) {
   try { localStorage.setItem(GARMIN_SYNC_STORE, JSON.stringify(cfg)); } catch (e) {}
@@ -2014,9 +2018,11 @@ function openGarminConfig() {
     '<option value="cn"' + (cfg.region !== 'global' ? ' selected' : '') + '>中国大陆（garmin.cn）</option>' +
     '<option value="global"' + (cfg.region === 'global' ? ' selected' : '') + '>国际（garmin.com）</option>' +
     '</select></label>' +
-    '<div class="form-note">打开 App 时每天自动同步一次，也可以随时点「佳明同步」。自动填 HRV、HRV 状态、睡眠得分、身体电量、静息心率 5 项；恢复时间与训练准备程度佳明个人 API 不提供，继续手填或留空。</div>' +
+    '<div class="form-note">打开 App 时每天自动同步一次，也可以随时点「佳明同步」。自动填 HRV、HRV 状态、睡眠得分、身体电量、静息心率 5 项；恢复时间与训练准备程度佳明个人 API 不提供，继续手填或留空。首次连上会自动补齐近 ' + GARMIN_HIST_DAYS + ' 天历史（只补空白项，不覆盖已手填或已同步的数据），恢复趋势图会更完整。</div>' +
     '<div class="form-actions">' + (cfg.key ? '<button type="button" class="fbtn" data-act="garmin-forget">断开</button>' : '') +
     '<button type="button" class="fbtn primary" data-act="garmin-save">保存并同步</button></div>' +
+    (cfg.key ? '<div class="form-actions" style="padding-top:0"><button type="button" class="fbtn" data-act="garmin-hist">' +
+      (garminSyncState.busy ? '补历史中…' : '重新补齐近 ' + GARMIN_HIST_DAYS + ' 天历史') + '</button></div>' : '') +
     '</div></div>';
   const p = modal.querySelector('.modal-panel'); if (p) p.setAttribute('data-noclose-mask', '');
   modal.classList.remove('hidden');
@@ -2038,23 +2044,82 @@ function garminSaveFromModal() {
 }
 function garminForget() {
   const cfg = garminCfgLoad();
-  const keep = { key: '', region: cfg.region, lastSync: 0, lastTryDate: '', lastResult: '' };
+  const keep = { key: '', region: cfg.region, lastSync: 0, lastTryDate: '', lastResult: '', histDone: false, histAt: 0 };
   garminCfgSave(keep);
   garminSyncState.busy = false;
   closeModal();
   if (ui.tab === 'today') render();
   toast('已断开佳明同步（已同步的恢复数据保留）');
 }
-function garminApplyRec(date, patch) {
+function garminDateMinus(dateStr, n) {
+  const d = new Date(dateStr + 'T00:00:00');
+  d.setDate(d.getDate() - n);
+  return todayStr(d);
+}
+/* onlyEmpty=true 用于历史回补：只补空白项，已有手填/已同步的值原样保留 */
+function garminApplyRec(date, patch, onlyEmpty) {
   const keys = Object.keys(patch || {}).filter(function (k) {
     return patch[k] !== undefined && patch[k] !== null && patch[k] !== '';
   });
   if (!keys.length) return 0;
   state.recovery = state.recovery || {};
   const rec = state.recovery[date] || (state.recovery[date] = {});
-  keys.forEach(function (k) { rec[k] = patch[k]; });
-  save();
-  return keys.length;
+  let n = 0;
+  keys.forEach(function (k) {
+    if (onlyEmpty && rec[k] !== undefined && rec[k] !== null && rec[k] !== '') return;
+    rec[k] = patch[k];
+    n++;
+  });
+  if (n) save();
+  return n;
+}
+/* 顺序回补近 GARMIN_HIST_DAYS 天历史：每天 3 个 GET，天与天之间留间隔避免触发佳明限流。
+   遇到 401/429 立刻中止并保留 histDone=false，下次点同步会重来。 */
+function garminBackfill(tk, cfg, manual, todayMsg, todayN) {
+  const dates = [];
+  for (let i = 1; i <= GARMIN_HIST_DAYS; i++) dates.push(garminDateMinus(ui.today, i));
+  const hdr = { Authorization: 'Bearer ' + tk.token };
+  const get = function (url) {
+    return garminHttp(tk.host + url, 'GET', hdr).then(function (r) { return r; }, function (e) { return { status: 0, body: '', err: String((e && e.message) || e || '') }; });
+  };
+  let idx = 0, daysFilled = 0, fieldsFilled = 0;
+  garminSyncState.hist = { done: 0, total: dates.length };
+  function progress() {
+    const el = document.getElementById('garminMsg');
+    if (el) el.textContent = '同步中… 补历史 ' + garminSyncState.hist.done + '/' + dates.length;
+  }
+  function finish(okAll) {
+    garminSyncState.busy = false;
+    garminSyncState.hist = null;
+    if (okAll) { cfg.histDone = true; cfg.histAt = Date.now(); garminCfgSave(cfg); }
+    if (ui.tab === 'today') render();
+    const bits = [];
+    if (todayN) bits.push(todayMsg);
+    if (daysFilled) bits.push('补齐近 ' + GARMIN_HIST_DAYS + ' 天历史 ' + daysFilled + ' 天 ' + fieldsFilled + ' 项');
+    if (!okAll) bits.push('历史没补完（佳明限流或登录过期），稍后再点一次同步接着补');
+    if (bits.length && (manual || todayN)) toast(bits.join('；'));
+  }
+  function step() {
+    if (idx >= dates.length) { finish(true); return; }
+    const d = dates[idx++];
+    Promise.all([
+      get('/usersummary-service/usersummary/daily?calendarDate=' + d),
+      get('/hrv-service/hrv/' + d),
+      get('/sleep-service/sleep/dailySleep?date=' + d),
+    ]).then(function (rs) {
+      const sum = rs[0], hrv = rs[1], slp = rs[2];
+      const codes = [sum.status, hrv.status, slp.status];
+      if (codes.indexOf(401) >= 0 || codes.indexOf(429) >= 0) { finish(false); return; }
+      const patch = Object.assign({}, garminParseSummary(garminReadJson(sum)), garminParseHrv(garminReadJson(hrv)), garminParseSleep(garminReadJson(slp)));
+      const k = garminApplyRec(d, patch, true);
+      if (k) { daysFilled++; fieldsFilled += k; }
+      garminSyncState.hist.done = idx;
+      progress();
+      setTimeout(step, 180);
+    });
+  }
+  progress();
+  step();
 }
 function garminRunSync(manual) {
   if (garminSyncState.busy) return;
@@ -2063,9 +2128,11 @@ function garminRunSync(manual) {
   const date = ui.today;
   const order = cfg.region === 'global' ? ['global', 'cn'] : ['cn', 'global'];
   garminSyncState.busy = true;
+  garminSyncState.hist = null;
   if (ui.tab === 'today') render();
   function fail(msg, toastIt) {
     garminSyncState.busy = false;
+    garminSyncState.hist = null;
     cfg.lastResult = msg;
     garminCfgSave(cfg);
     if (ui.tab === 'today') render();
@@ -2095,21 +2162,22 @@ function garminRunSync(manual) {
       get('/usersummary-service/usersummary/daily?calendarDate=' + date),
       get('/hrv-service/hrv/' + date),
       get('/sleep-service/sleep/dailySleep?date=' + date),
-    ]);
+    ]).then(function (rs) { return { tk: tk, rs: rs }; });
   }, function (err) {
     return { __err: (err && err.kind) || 'NET', __detail: (err && err.detail) || '' };
-  }).then(function (rs) {
-    if (rs && rs.__err) {
-      if (rs.__err === 'KEY') fail('Key 无效或已过期：去 Garmin Connect 网页重新生成', manual);
-      else if (rs.__err === 'LIMIT') fail('佳明限流，稍后再试', manual);
+  }).then(function (res) {
+    if (res && res.__err) {
+      if (res.__err === 'KEY') fail('Key 无效或已过期：去 Garmin Connect 网页重新生成', manual);
+      else if (res.__err === 'LIMIT') fail('佳明限流，稍后再试', manual);
       else {
-        const why = String(rs.__detail || '').slice(0, 120);
+        const why = String(res.__detail || '').slice(0, 120);
         fail(nativeFetchAvailable()
           ? '同步失败：网络不可用（检查手机网络后重试）' + (why ? '｜' + why : '')
           : '同步失败：网络不可用（网页版受跨域限制，请在 App 内使用）', manual);
       }
       return;
     }
+    const tk = res.tk, rs = res.rs;
     const sum = rs[0], hrv = rs[1], slp = rs[2];
     if (!sum.status && !hrv.status && !slp.status) {
       const why = [sum, hrv, slp].map(function (r) { return (r && r.err) ? String(r.err) : ''; }).filter(Boolean)[0] || '';
@@ -2124,22 +2192,28 @@ function garminRunSync(manual) {
     }
     const patch = Object.assign({}, garminParseSummary(garminReadJson(sum)), garminParseHrv(garminReadJson(hrv)), garminParseSleep(garminReadJson(slp)));
     const n = garminApplyRec(date, patch);
-    garminSyncState.busy = false;
+    let todayMsg;
     if (n) {
       const label = Object.keys(patch).map(function (k) { return GARMIN_FIELD_LABEL[k] || k; }).join('、');
       cfg.lastSync = Date.now();
       cfg.lastTryDate = date;
       cfg.lastResult = 'ok';
       garminCfgSave(cfg);
-      if (ui.tab === 'today') render();
-      if (manual || n) toast('佳明已同步 ' + n + ' 项：' + label);
+      todayMsg = '佳明已同步 ' + n + ' 项：' + label;
     } else {
       cfg.lastTryDate = date;
       cfg.lastResult = '今天还没有可用数据（手表未同步）';
       garminCfgSave(cfg);
-      if (ui.tab === 'today') render();
-      if (manual) toast('佳明今天还没有数据：等手表同步后再试');
+      todayMsg = '佳明今天还没有数据：等手表同步后再试';
     }
+    if (ui.tab === 'today') render();
+    if (cfg.histDone) {
+      garminSyncState.busy = false;
+      if (ui.tab === 'today') render();
+      if (manual || n) toast(todayMsg);
+      return;
+    }
+    garminBackfill(tk, cfg, manual, todayMsg, n);
   }).catch(function (e) {
     fail('同步失败：' + ((e && e.message) || '未知错误'), manual);
   });
@@ -2178,7 +2252,7 @@ function recCheckInHTML() {
     '<label class="rec-f">静息心率 (bpm)<input type="number" inputmode="numeric" step="1" min="30" max="120" data-rf="rhr" value="' + esc(num('rhr')) + '"></label>' +
     '<label class="rec-f">训练准备程度 (选填)<input type="number" inputmode="numeric" step="1" min="0" max="100" data-rf="readiness" value="' + esc(num('readiness')) + '"></label>' +
     '</div><div class="garmin-row" id="garminRow">' + garminRowHTML() + '</div>' +
-    '<div class="rec-tip">点「佳明同步」自动填 HRV、HRV 状态、睡眠得分、身体电量、静息心率 5 项；恢复时间与训练准备程度佳明个人 API 不提供，可留空。哪天没戴表就留空。</div>' : '';
+    '<div class="rec-tip">点「佳明同步」自动填 HRV、HRV 状态、睡眠得分、身体电量、静息心率 5 项；首次连上会自动补齐近 30 天历史（只补空白项，不覆盖手填）。恢复时间与训练准备程度佳明个人 API 不提供，可留空。哪天没戴表就留空。</div>' : '';
   return '<div class="rec-card' + (open ? '' : ' collapsed') + '">' + head + body + '</div>';
 }
 function recoverySuggestHTML() {
@@ -2209,16 +2283,19 @@ function recoveryDeloadBannerHTML() {
     '<button type="button" class="btn sec" data-act="deload-skip">本周不减</button></div></div>';
 }
 function recoveryTrendHTML() {
-  /* 近 30 天身体电量 / 睡眠得分折线 + 过度训练预警 */
+  /* 近 30 天身体电量 / 睡眠得分折线 + 过度训练预警
+     v60：横轴按真实日期等比例铺开（不再按点数均分），并接收佳明回补的历史点；缺测的日子自然留白 */
   const cutoff = todayStr(new Date(new Date(ui.today + 'T00:00:00').getTime() - 30 * 86400000));
-  const pts = Object.keys(state.recovery || {}).filter(k => k >= cutoff).sort();
+  const pts = Object.keys(state.recovery || {}).filter(k => k >= cutoff && k <= ui.today).sort();
   const batt = pts.map(k => ({ d: k, v: Number(state.recovery[k].battery) })).filter(x => x.v > 0);
   const sleep = pts.map(k => ({ d: k, v: Number(state.recovery[k].sleep) })).filter(x => x.v > 0);
   if (batt.length < 2 && sleep.length < 2) return '';
   const W = 280, H = 120, pad = 18;
+  const t0 = new Date(cutoff + 'T00:00:00').getTime(), t1 = new Date(ui.today + 'T00:00:00').getTime();
+  const xOf = d => pad + (new Date(d + 'T00:00:00').getTime() - t0) / ((t1 - t0) || 1) * (W - 2 * pad);
   function line(arr, color) {
     if (arr.length < 2) return '';
-    const xs = arr.map((_, i) => pad + i * (W - 2 * pad) / (arr.length - 1));
+    const xs = arr.map(x => xOf(x.d));
     const vals = arr.map(x => x.v);
     const min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
     const span = (max - min) || 1;
@@ -2239,7 +2316,7 @@ function recoveryTrendHTML() {
     const avg = a => a.reduce((s, x) => s + x, 0) / a.length;
     if (avg(bNow) <= avg(bPrev) - 10) warn = '<div class="rec-warn">⚠ 训练量上涨且身体电量走低 —— 典型的恢复不足信号，建议安排减量周。</div>';
   }
-  return '<div class="stat-card"><div class="stat-h">恢复趋势（近 30 天 · 手动打卡）<span class="rec-legend"><i style="background:#E8973A"></i>身体电量 <i style="background:#3B6FE0"></i>睡眠得分</span></div>' +
+  return '<div class="stat-card"><div class="stat-h">恢复趋势（近 30 天 · 手动 + 佳明）<span class="rec-legend"><i style="background:#E8973A"></i>身体电量 <i style="background:#3B6FE0"></i>睡眠得分</span></div>' +
     (batt.length + sleep.length < 2 ? '<div class="empty">再打卡几天就能看到曲线</div>' :
       '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '">' + line(batt, '#E8973A') + line(sleep, '#3B6FE0') + '</svg>') + warn + '</div>';
 }
@@ -3263,7 +3340,7 @@ function closeMore() {
    现在只让 SW 检查更新 + 带时间戳重载（保留 sharecode 参数）绕开两层缓存；
    新版本由 SW 自身的 activate 正常淘汰旧 Cache，无需前端强删。
    重载前先写一份独立安全快照，即便极端情况下数据异常也能从「备份」页一键恢复。 */
-const APP_VERSION = 'v59';
+const APP_VERSION = 'v60';
 function appRefreshURL(base) {
   const src = base || (typeof window !== 'undefined' && window.location ? window.location.href : '');
   try {
@@ -7159,6 +7236,15 @@ document.addEventListener('click', function (e) {
   if (act === 'garmin-sync') { garminRunSync(true); return; }
   if (act === 'garmin-save') { garminSaveFromModal(); return; }
   if (act === 'garmin-forget') { garminForget(); return; }
+  if (act === 'garmin-hist') {
+    if (garminSyncState.busy) { toast('正在同步，稍等'); return; }
+    const c = garminCfgLoad();
+    c.histDone = false; c.histAt = 0;
+    garminCfgSave(c);
+    closeModal();
+    garminRunSync(true);
+    return;
+  }
   if (act === 'toggle-warmup') { ui.warmupOpen = !ui.warmupOpen; saveUI(); render(); return; }
   /* 佳明导出已下线：旧缓存里若残留按钮，也不再触发任何导出动作 */
   if (!FEATURE_GARMIN_EXPORT && /^garmin-(one|all|copy-notes)$/.test(act)) return;
