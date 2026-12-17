@@ -1920,13 +1920,19 @@ function garminStatusText() {
 function garminHttp(url, method, headers) {
   const hs = headers || {};
   if (nativeFetchAvailable()) {
+    /* v59：原生桥失败（host not allowed / 离线 / TLS / 超时）以前被吞成笼统的「网络不可用」，
+       无法区分是白名单没生效还是手机真连不上佳明。这里把原生报错原样带回上层显示。 */
     return window.__TL_NATIVE__.httpRequest(url, method || 'GET', hs, '').then(function (r) {
       return { status: Number(r && r.status) || 0, body: String((r && r.body) || '') };
+    }, function (e) {
+      return { status: 0, body: '', err: String((e && e.message) || e || '原生请求失败') };
     });
   }
   if (typeof fetch !== 'function') return Promise.reject(new Error('NO_FETCH'));
   return fetch(url, { method: method || 'GET', headers: hs, cache: 'no-store' }).then(function (r) {
     return r.text().then(function (t) { return { status: r.status, body: t }; });
+  }, function (e) {
+    return { status: 0, body: '', err: String((e && e.message) || e || 'fetch 失败') };
   });
 }
 function garminTokenGet(host, key) {
@@ -1936,6 +1942,7 @@ function garminTokenGet(host, key) {
     if (r.status !== 200) {
       const e = new Error('TOKEN_' + r.status);
       e.status = r.status;
+      e.detail = r.err || '';
       throw e;
     }
     let t = String(r.body || '').trim();
@@ -2065,14 +2072,16 @@ function garminRunSync(manual) {
     if (toastIt) toast(msg);
   }
   let sawHttp = false;
+  const netErrs = [];
   function tryToken(i) {
-    if (i >= order.length) return Promise.reject({ kind: sawHttp ? 'KEY' : 'NET' });
+    if (i >= order.length) return Promise.reject({ kind: sawHttp ? 'KEY' : 'NET', detail: netErrs.join('；') });
     const host = GARMIN_API_HOSTS[order[i]];
     return garminTokenGet(host, cfg.key).then(function (token) {
       return { region: order[i], host: host, token: token };
     }, function (e) {
       if (e && e.status === 429) return Promise.reject({ kind: 'LIMIT' });
       if (e && e.status) sawHttp = true;
+      else netErrs.push(order[i] + ': ' + String((e && (e.detail || e.message)) || '无响应').slice(0, 80));
       return tryToken(i + 1);
     });
   }
@@ -2080,7 +2089,7 @@ function garminRunSync(manual) {
     if (cfg.region !== tk.region) { cfg.region = tk.region; garminCfgSave(cfg); }
     const hdr = { Authorization: 'Bearer ' + tk.token };
     const get = function (url) {
-      return garminHttp(tk.host + url, 'GET', hdr).then(function (r) { return r; }, function () { return { status: 0, body: '' }; });
+      return garminHttp(tk.host + url, 'GET', hdr).then(function (r) { return r; }, function (e) { return { status: 0, body: '', err: String((e && e.message) || e || '') }; });
     };
     return Promise.all([
       get('/usersummary-service/usersummary/daily?calendarDate=' + date),
@@ -2088,20 +2097,24 @@ function garminRunSync(manual) {
       get('/sleep-service/sleep/dailySleep?date=' + date),
     ]);
   }, function (err) {
-    return { __err: (err && err.kind) || 'NET' };
+    return { __err: (err && err.kind) || 'NET', __detail: (err && err.detail) || '' };
   }).then(function (rs) {
     if (rs && rs.__err) {
       if (rs.__err === 'KEY') fail('Key 无效或已过期：去 Garmin Connect 网页重新生成', manual);
       else if (rs.__err === 'LIMIT') fail('佳明限流，稍后再试', manual);
-      else fail(nativeFetchAvailable()
-        ? '同步失败：网络不可用（检查手机网络后重试）'
-        : '同步失败：网络不可用（网页版受跨域限制，请在 App 内使用）', manual);
+      else {
+        const why = String(rs.__detail || '').slice(0, 120);
+        fail(nativeFetchAvailable()
+          ? '同步失败：网络不可用（' + (why || '检查手机网络后重试') + '）'
+          : '同步失败：网络不可用（网页版受跨域限制，请在 App 内使用）', manual);
+      }
       return;
     }
     const sum = rs[0], hrv = rs[1], slp = rs[2];
     if (!sum.status && !hrv.status && !slp.status) {
+      const why = [sum, hrv, slp].map(function (r) { return (r && r.err) ? String(r.err) : ''; }).filter(Boolean)[0] || '';
       fail(nativeFetchAvailable()
-        ? '同步失败：连不上佳明（检查手机网络后重试）'
+        ? '同步失败：连不上佳明（' + (why ? why.slice(0, 120) : '检查手机网络后重试') + '）'
         : '同步失败：连不上佳明（检查网络；网页版受跨域限制，请用 App）', manual);
       return;
     }
@@ -3250,7 +3263,7 @@ function closeMore() {
    现在只让 SW 检查更新 + 带时间戳重载（保留 sharecode 参数）绕开两层缓存；
    新版本由 SW 自身的 activate 正常淘汰旧 Cache，无需前端强删。
    重载前先写一份独立安全快照，即便极端情况下数据异常也能从「备份」页一键恢复。 */
-const APP_VERSION = 'v58';
+const APP_VERSION = 'v59';
 function appRefreshURL(base) {
   const src = base || (typeof window !== 'undefined' && window.location ? window.location.href : '');
   try {
