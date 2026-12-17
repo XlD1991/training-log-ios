@@ -198,7 +198,10 @@ static NSString *TLMimeType(NSString *path) {
             [host isEqualToString:@"strength-workout-log.app.workbuddy.host"] ||
             [host hasSuffix:@".app.workbuddy.host"] ||
             [host isEqualToString:@"www.workbuddy.cn"] ||
-            [host hasSuffix:@".workbuddy.cn"]
+            [host hasSuffix:@".workbuddy.cn"] ||
+            /* v58 佳明 Personal API：中国大陆 / 国际两个官方域名，仅放行这两个精确主机 */
+            [host isEqualToString:@"personal.connectapi.garmin.cn"] ||
+            [host isEqualToString:@"personal.connectapi.garmin.com"]
         );
         if (!allowed) { finish(0, @{}, @"", @"host not allowed"); return; }
 

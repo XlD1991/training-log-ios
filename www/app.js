@@ -8,19 +8,8 @@
    力量与有氧可互相替换：state.slotModes 保存每个位置的类型覆盖；
    力量位改成有氧则改记时长 / 功率 / 心率 / 踏频，有氧位改成力量则改记重量 / 次数，历史记录不追溯改写。 */
 
-const DIET_MEALS = [
-  { key: 'breakfast', name: '早餐' },
-  { key: 'lunch', name: '午餐' },
-  { key: 'dinner', name: '晚餐' },
-  { key: 'snack', name: '加餐' },
-];
-const DIET_ACTIVITY = [
-  { v: 1.2, label: '久坐（几乎不活动）' },
-  { v: 1.375, label: '轻度活动（每周 1—3 次）' },
-  { v: 1.55, label: '中度活动（每周 3—5 次）' },
-  { v: 1.725, label: '高强度（每周 6—7 次）' },
-  { v: 1.9, label: '极高（体力活 / 双练）' },
-];
+/* 饮食界面已移除（2026-12-05）。DIET_GOAL_DEFAULT 保留：state.diet 仍按旧结构
+   读入并原样写回，旧备份 / 云同步里的饮食记录不会因为这次改版被清掉。 */
 const DIET_GOAL_DEFAULT = { sex: 'm', age: 30, height: 175, activity: 1.55, proteinPerKg: 1.8, fatPerKg: 0.9, rate: 0.25, targetWeight: 0 };
 
 
@@ -1109,6 +1098,14 @@ function restLabel(sec) {
   const m = Math.floor(sec / 60), s = sec % 60;
   return s ? m + ' 分 ' + s + ' 秒' : m + ' 分钟';
 }
+/* 按钮 / 徽标里的紧凑写法：「组间休息 1 分 15 秒」在 390pt 宽下要折两行、
+   320pt 下直接溢出按钮。用 1:15 这种计时器写法，一行放得下，含义不变。 */
+function restShort(sec) {
+  const t = Math.max(0, Math.round(Number(sec) || 0));
+  if (t < 60) return t + ' 秒';
+  const m = Math.floor(t / 60), s = t % 60;
+  return s ? m + ':' + (s < 10 ? '0' : '') + s : m + ' 分';
+}
 
 const ui = {
   tab: 'today',
@@ -1149,7 +1146,7 @@ const ui = {
    iOS jetsam 直接杀进程，通常不会派发 pagehide，所以关键状态变化时即时落盘，
    生命周期事件只作兜底。计时器用绝对时间戳，被杀多久都能续算。 */
 const UI_KEY = 'workout_log_ui_v1';
-const UI_TABS = ['today', 'diet', 'plan', 'history', 'gear', 'cardio', 'rules', 'body', 'backup'];
+const UI_TABS = ['today', 'plan', 'history', 'gear', 'cardio', 'rules', 'body', 'backup'];
 const CARDIO_TIMER_MAX_MS = 6 * 60 * 60 * 1000;   // 残留超过 6 小时视为过期，避免跨天续算出荒唐时长
 
 /* v18：底部只留 4 个主入口，低频页收进「更多」半屏面板。
@@ -1361,6 +1358,7 @@ function applyDayRollover(prev, to, silent) {
   ui.rollover = (silent || !info.last) ? null : info;
   clearExpiredSessionUI();
   render();
+  try { setTimeout(garminAutoSync, 1000); } catch (e) {}
 }
 
 /* 返回 true 表示日期刚变化且已重渲染；调用方应放弃本次点击，
@@ -1749,8 +1747,15 @@ function blockInfo(dateStr) {
   if (blockCache[ws] !== undefined) return blockCache[ws];
   let out = null;
   const n = trainedWeeksEndingAt(ws);
-  if (n > 0) {
-    const idx = (n - 1) % BLOCK_WEEKS;
+  /* v56：本周还没记录时，trainedWeeksEndingAt 会回退到上周，于是「周一早上」显示的是上周的
+     周期位置：第 2 周周一显示第 1 周（当天 18 组而不是 19 组），记完第一组才跳成第 2 周，
+     当天组数在练习途中自己变了。减量周更糟——早上按峰值 20 组练，记一组后变成 ×0.7 的 12 组。
+     现在：当前周 / 未来周按「上一段连续训练 + 1」定位；过去的空白周仍然回退，跳过一整周不推进周期。
+     只改定位（pos），totalWeeks 仍报真实已练周数，避免「已连续训练 2 周」的假话。 */
+  const wsHasRecords = weekCount(state.records, new Date(ws + 'T00:00:00')) > 0;
+  const pos = (n > 0 && !wsHasRecords && ws >= weekStartOf(ui.today)) ? n + 1 : n;
+  if (pos > 0) {
+    const idx = (pos - 1) % BLOCK_WEEKS;
     const last = idx === BLOCK_WEEKS - 1;
     const skipped = !!(state.blockSkip && state.blockSkip[ws]);
     const forced = !!(state.deload && state.deload[ws]);
@@ -1863,6 +1868,279 @@ function recSummaryText(open) {
   const filled = keys.filter(k => r[k] !== undefined && r[k] !== null && r[k] !== '').length;
   return (filled ? '已填 ' + filled + '/7 项' : '未打卡 · 30 秒填完') + (open ? ' ▴' : ' ▾');
 }
+/* ================= 佳明 Personal API · 晨间恢复自动同步 =================
+   官方「Garmin Connect Personal API」：用户在 Garmin Connect 网页版自建个人 API Key，
+   POST /personalapitoken-service/personal-api/personal-api-key/token（Authorization: ApiKey <key>）
+   换取 24 小时有效的 Bearer Token（成功时响应体是纯文本 JWT，不是 JSON）。
+   数据域：中国大陆 https://personal.connectapi.garmin.cn，国际 https://personal.connectapi.garmin.com。
+   可自动填 5 项：HRV（hrvSummary.lastNightAvg）、HRV 状态（hrvSummary.status）、
+   睡眠得分（sleepScores.overall.value）、身体电量（bodyBatteryAtWakeTime）、
+   静息心率（restingHeartRate）。恢复时间 / 训练准备程度不在个人 API 内，仍手填或留空。
+   Key 只存本机 localStorage（GARMIN_SYNC_STORE），不进 state、不进备份、不进云同步。 */
+const GARMIN_SYNC_STORE = 'tl_garmin_sync_v1';
+const GARMIN_API_HOSTS = {
+  cn: 'https://personal.connectapi.garmin.cn',
+  global: 'https://personal.connectapi.garmin.com',
+};
+const GARMIN_FIELD_LABEL = { hrv: 'HRV', hrvStatus: 'HRV 状态', sleep: '睡眠得分', battery: '身体电量', rhr: '静息心率' };
+var garminSyncState = { busy: false };
+
+function garminCfgLoad() {
+  try {
+    const o = JSON.parse(localStorage.getItem(GARMIN_SYNC_STORE) || '{}');
+    if (o && typeof o === 'object') {
+      return {
+        key: typeof o.key === 'string' ? o.key : '',
+        region: o.region === 'global' ? 'global' : 'cn',
+        lastSync: Number(o.lastSync) || 0,
+        lastTryDate: typeof o.lastTryDate === 'string' ? o.lastTryDate : '',
+        lastResult: typeof o.lastResult === 'string' ? o.lastResult : '',
+      };
+    }
+  } catch (e) {}
+  return { key: '', region: 'cn', lastSync: 0, lastTryDate: '', lastResult: '' };
+}
+function garminCfgSave(cfg) {
+  try { localStorage.setItem(GARMIN_SYNC_STORE, JSON.stringify(cfg)); } catch (e) {}
+}
+function garminTimeLabel(ts) {
+  const d = new Date(ts);
+  const p = n => String(n).padStart(2, '0');
+  return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+function garminStatusText() {
+  const cfg = garminCfgLoad();
+  if (!cfg.key) return '未连接 · 填一次 API Key，晨间自动填 5 项';
+  if (garminSyncState.busy) return '同步中…';
+  if (cfg.lastSync && cfg.lastResult !== 'ERR') return '已连接 · 上次同步 ' + garminTimeLabel(cfg.lastSync);
+  if (cfg.lastResult && cfg.lastResult !== 'ok') return cfg.lastResult;
+  return '已连接 · 待同步';
+}
+/* 有原生桥走 NSURLSession（App 内不受跨域限制）；普通浏览器降级 fetch（会受 Garmin CORS 限制） */
+function garminHttp(url, method, headers) {
+  const hs = headers || {};
+  if (nativeFetchAvailable()) {
+    return window.__TL_NATIVE__.httpRequest(url, method || 'GET', hs, '').then(function (r) {
+      return { status: Number(r && r.status) || 0, body: String((r && r.body) || '') };
+    });
+  }
+  if (typeof fetch !== 'function') return Promise.reject(new Error('NO_FETCH'));
+  return fetch(url, { method: method || 'GET', headers: hs, cache: 'no-store' }).then(function (r) {
+    return r.text().then(function (t) { return { status: r.status, body: t }; });
+  });
+}
+function garminTokenGet(host, key) {
+  return garminHttp(host + '/personalapitoken-service/personal-api/personal-api-key/token', 'POST', {
+    Authorization: 'ApiKey ' + key,
+  }).then(function (r) {
+    if (r.status !== 200) {
+      const e = new Error('TOKEN_' + r.status);
+      e.status = r.status;
+      throw e;
+    }
+    let t = String(r.body || '').trim();
+    if (t.charAt(0) === '{') {
+      try { const o = JSON.parse(t); t = o.access_token || o.accessToken || ''; } catch (e2) {}
+    }
+    if (!t || t.length < 20) throw new Error('TOKEN_EMPTY');
+    return t;
+  });
+}
+function garminReadJson(r) {
+  if (!r || r.status === 204 || r.status !== 200) return null;
+  const t = String(r.body || '').trim();
+  if (!t) return null;
+  try { return JSON.parse(t); } catch (e) { return null; }
+}
+function garminParseSummary(o) {
+  const out = {};
+  if (!o || typeof o !== 'object') return out;
+  const rhr = Number(o.restingHeartRate);
+  if (isFinite(rhr) && rhr >= 25 && rhr <= 120) out.rhr = Math.round(rhr);
+  let bat = o.bodyBatteryAtWakeTime;
+  if (bat === null || bat === undefined || bat === '') bat = o.bodyBatteryMostRecentValue;
+  bat = Number(bat);
+  if (isFinite(bat) && bat >= 0 && bat <= 100) out.battery = Math.round(bat);
+  return out;
+}
+function garminParseHrv(o) {
+  const out = {};
+  const s = (o && (o.hrvSummary || o)) || {};
+  const v = Number(s.lastNightAvg);
+  if (isFinite(v) && v > 0 && v < 300) out.hrv = Math.round(v);
+  const map = { BALANCED: 'balanced', UNBALANCED: 'unbalanced', LOW: 'low', POOR: 'low' };
+  const st = String(s.status || '').toUpperCase();
+  if (map[st]) out.hrvStatus = map[st];
+  return out;
+}
+function garminParseSleep(o) {
+  const out = {};
+  const d = (o && (o.dailySleepDTO || o)) || {};
+  let v = null;
+  if (d.sleepScores && typeof d.sleepScores === 'object') {
+    const ov = d.sleepScores.overall || d.sleepScores.overallScore || d.sleepScores.total;
+    if (ov && typeof ov === 'object') v = ov.value;
+    else if (typeof ov === 'number') v = ov;
+  }
+  if (v === null && typeof d.sleepScore === 'number') v = d.sleepScore;
+  v = Number(v);
+  if (isFinite(v) && v > 0 && v <= 100) out.sleep = Math.round(v);
+  return out;
+}
+function garminRowHTML() {
+  const cfg = garminCfgLoad();
+  return '<button type="button" class="btn garmin-go" data-act="garmin-sync"' + (garminSyncState.busy ? ' disabled' : '') + '>' +
+    (cfg.key ? '⌚ 佳明同步' : '⌚ 连接佳明') + '</button>' +
+    '<button type="button" class="btn sec garmin-gear" data-act="garmin-config">API Key</button>' +
+    '<span class="garmin-msg" id="garminMsg">' + esc(garminStatusText()) + '</span>';
+}
+function openGarminConfig() {
+  const cfg = garminCfgLoad();
+  const modal = document.getElementById('modal');
+  modal.innerHTML = '<div class="modal-mask" data-act="close-modal"></div>' +
+    '<div class="modal-panel">' +
+    '<div class="modal-head"><b>佳明晨间数据同步</b><div class="modal-head-r"><button type="button" class="modal-x" data-act="close-modal" aria-label="关闭">✕</button></div></div>' +
+    '<div class="form">' +
+    '<div class="form-tip">在手机浏览器登录 Garmin Connect 网页版 → 个人资料与账户 → 设置 → 个人 API 密钥 → 创建密钥（只显示一次）。密钥只保存在这台手机，不进备份与云同步。</div>' +
+    '<label class="fld"><span>个人 API Key</span><input class="exf" id="garminKeyInput" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="粘贴 API Key" value="' + esc(cfg.key) + '"></label>' +
+    '<label class="fld"><span>佳明账号区域</span><select class="exf" id="garminRegionSel">' +
+    '<option value="cn"' + (cfg.region !== 'global' ? ' selected' : '') + '>中国大陆（garmin.cn）</option>' +
+    '<option value="global"' + (cfg.region === 'global' ? ' selected' : '') + '>国际（garmin.com）</option>' +
+    '</select></label>' +
+    '<div class="form-note">打开 App 时每天自动同步一次，也可以随时点「佳明同步」。自动填 HRV、HRV 状态、睡眠得分、身体电量、静息心率 5 项；恢复时间与训练准备程度佳明个人 API 不提供，继续手填或留空。</div>' +
+    '<div class="form-actions">' + (cfg.key ? '<button type="button" class="fbtn" data-act="garmin-forget">断开</button>' : '') +
+    '<button type="button" class="fbtn primary" data-act="garmin-save">保存并同步</button></div>' +
+    '</div></div>';
+  const p = modal.querySelector('.modal-panel'); if (p) p.setAttribute('data-noclose-mask', '');
+  modal.classList.remove('hidden');
+}
+function garminSaveFromModal() {
+  const modal = document.getElementById('modal');
+  const kEl = modal.querySelector('#garminKeyInput');
+  const rEl = modal.querySelector('#garminRegionSel');
+  const key = kEl ? String(kEl.value || '').trim() : '';
+  if (!key) { toast('请填写个人 API Key'); return; }
+  if (/\s/.test(key) || key.length < 16) { toast('Key 看起来不完整，重新复制一次'); return; }
+  const cfg = garminCfgLoad();
+  cfg.key = key;
+  cfg.region = rEl && rEl.value === 'global' ? 'global' : 'cn';
+  cfg.lastResult = '';
+  garminCfgSave(cfg);
+  closeModal();
+  garminRunSync(true);
+}
+function garminForget() {
+  const cfg = garminCfgLoad();
+  const keep = { key: '', region: cfg.region, lastSync: 0, lastTryDate: '', lastResult: '' };
+  garminCfgSave(keep);
+  garminSyncState.busy = false;
+  closeModal();
+  if (ui.tab === 'today') render();
+  toast('已断开佳明同步（已同步的恢复数据保留）');
+}
+function garminApplyRec(date, patch) {
+  const keys = Object.keys(patch || {}).filter(function (k) {
+    return patch[k] !== undefined && patch[k] !== null && patch[k] !== '';
+  });
+  if (!keys.length) return 0;
+  state.recovery = state.recovery || {};
+  const rec = state.recovery[date] || (state.recovery[date] = {});
+  keys.forEach(function (k) { rec[k] = patch[k]; });
+  save();
+  return keys.length;
+}
+function garminRunSync(manual) {
+  if (garminSyncState.busy) return;
+  const cfg = garminCfgLoad();
+  if (!cfg.key) { if (manual) openGarminConfig(); return; }
+  const date = ui.today;
+  const order = cfg.region === 'global' ? ['global', 'cn'] : ['cn', 'global'];
+  garminSyncState.busy = true;
+  if (ui.tab === 'today') render();
+  function fail(msg, toastIt) {
+    garminSyncState.busy = false;
+    cfg.lastResult = msg;
+    garminCfgSave(cfg);
+    if (ui.tab === 'today') render();
+    if (toastIt) toast(msg);
+  }
+  let sawHttp = false;
+  function tryToken(i) {
+    if (i >= order.length) return Promise.reject({ kind: sawHttp ? 'KEY' : 'NET' });
+    const host = GARMIN_API_HOSTS[order[i]];
+    return garminTokenGet(host, cfg.key).then(function (token) {
+      return { region: order[i], host: host, token: token };
+    }, function (e) {
+      if (e && e.status === 429) return Promise.reject({ kind: 'LIMIT' });
+      if (e && e.status) sawHttp = true;
+      return tryToken(i + 1);
+    });
+  }
+  tryToken(0).then(function (tk) {
+    if (cfg.region !== tk.region) { cfg.region = tk.region; garminCfgSave(cfg); }
+    const hdr = { Authorization: 'Bearer ' + tk.token };
+    const get = function (url) {
+      return garminHttp(tk.host + url, 'GET', hdr).then(function (r) { return r; }, function () { return { status: 0, body: '' }; });
+    };
+    return Promise.all([
+      get('/usersummary-service/usersummary/daily?calendarDate=' + date),
+      get('/hrv-service/hrv/' + date),
+      get('/sleep-service/sleep/dailySleep?date=' + date),
+    ]);
+  }, function (err) {
+    return { __err: (err && err.kind) || 'NET' };
+  }).then(function (rs) {
+    if (rs && rs.__err) {
+      if (rs.__err === 'KEY') fail('Key 无效或已过期：去 Garmin Connect 网页重新生成', manual);
+      else if (rs.__err === 'LIMIT') fail('佳明限流，稍后再试', manual);
+      else fail(nativeFetchAvailable()
+        ? '同步失败：网络不可用（检查手机网络后重试）'
+        : '同步失败：网络不可用（网页版受跨域限制，请在 App 内使用）', manual);
+      return;
+    }
+    const sum = rs[0], hrv = rs[1], slp = rs[2];
+    if (!sum.status && !hrv.status && !slp.status) {
+      fail(nativeFetchAvailable()
+        ? '同步失败：连不上佳明（检查手机网络后重试）'
+        : '同步失败：连不上佳明（检查网络；网页版受跨域限制，请用 App）', manual);
+      return;
+    }
+    if (sum.status === 401 || hrv.status === 401 || slp.status === 401) {
+      fail('佳明拒了这次请求，稍后重试或重新填 Key', manual);
+      return;
+    }
+    const patch = Object.assign({}, garminParseSummary(garminReadJson(sum)), garminParseHrv(garminReadJson(hrv)), garminParseSleep(garminReadJson(slp)));
+    const n = garminApplyRec(date, patch);
+    garminSyncState.busy = false;
+    if (n) {
+      const label = Object.keys(patch).map(function (k) { return GARMIN_FIELD_LABEL[k] || k; }).join('、');
+      cfg.lastSync = Date.now();
+      cfg.lastTryDate = date;
+      cfg.lastResult = 'ok';
+      garminCfgSave(cfg);
+      if (ui.tab === 'today') render();
+      if (manual || n) toast('佳明已同步 ' + n + ' 项：' + label);
+    } else {
+      cfg.lastTryDate = date;
+      cfg.lastResult = '今天还没有可用数据（手表未同步）';
+      garminCfgSave(cfg);
+      if (ui.tab === 'today') render();
+      if (manual) toast('佳明今天还没有数据：等手表同步后再试');
+    }
+  }).catch(function (e) {
+    fail('同步失败：' + ((e && e.message) || '未知错误'), manual);
+  });
+}
+function garminAutoSync() {
+  const cfg = garminCfgLoad();
+  if (!cfg.key) return;
+  const date = ui.today;
+  if (cfg.lastTryDate === date) return;
+  cfg.lastTryDate = date;
+  garminCfgSave(cfg);
+  garminRunSync(false);
+}
+
 function recCheckInHTML() {
   /* 只在查看真实今天时显示（打卡按日期存） */
   const wdKey = WEEKDAY_KEYS[new Date(ui.today + 'T00:00:00').getDay()];
@@ -1886,7 +2164,8 @@ function recCheckInHTML() {
     '<label class="rec-f">恢复时间 (h)<input type="number" inputmode="numeric" step="1" min="0" data-rf="recTime" value="' + esc(num('recTime')) + '"></label>' +
     '<label class="rec-f">静息心率 (bpm)<input type="number" inputmode="numeric" step="1" min="30" max="120" data-rf="rhr" value="' + esc(num('rhr')) + '"></label>' +
     '<label class="rec-f">训练准备程度 (选填)<input type="number" inputmode="numeric" step="1" min="0" max="100" data-rf="readiness" value="' + esc(num('readiness')) + '"></label>' +
-    '</div><div class="rec-tip">早上看一眼佳明 255（晨间报告 / 表盘小工具），30 秒填完；哪天没戴表就留空。</div>' : '';
+    '</div><div class="garmin-row" id="garminRow">' + garminRowHTML() + '</div>' +
+    '<div class="rec-tip">点「佳明同步」自动填 HRV、HRV 状态、睡眠得分、身体电量、静息心率 5 项；恢复时间与训练准备程度佳明个人 API 不提供，可留空。哪天没戴表就留空。</div>' : '';
   return '<div class="rec-card' + (open ? '' : ' collapsed') + '">' + head + body + '</div>';
 }
 function recoverySuggestHTML() {
@@ -1964,6 +2243,25 @@ function supersetModalHTML(exKey) {
   const partner = supersetPartner(exKey);
   const sameDay = dayPositions(dayKey).filter(p => p.type === 'strength' && p.key !== exKey)
     .map(p => findEx(p.key)).filter(Boolean);
+  const partnerEx = partner ? effEx(findEx(partner)) : null;
+  /* v51：解除入口原先只是底部一行 12px 红字，滚动后基本看不见。
+     现在配对状态下先在顶部放一条「当前超级组」状态卡，右侧一个白底红边的大按钮直接解除；
+     列表里的当前项也改成「点此解除」；底部再留一个全宽 danger 按钮兜底。 */
+  const stateHTML = partner ? (function () {
+    const selfLbl = supersetSelfLabel(exKey) || 'A1';
+    const otherLbl = selfLbl === 'A1' ? 'A2' : 'A1';
+    return '<div class="pair-state">' +
+      '<div class="ps-main">' +
+        '<span class="ps-tag">当前超级组</span>' +
+        '<div class="ps-flow"><b>' + esc(ex.name) + '</b><i>' + selfLbl + '</i>' +
+          '<span class="ps-arrow">↔</span>' +
+          '<b>' + esc((partnerEx || {}).name || partner) + '</b><i>' + otherLbl + '</i></div>' +
+        '<div class="ps-hint">做完一侧一组不休息，接着做另一侧；成对完成再休息。</div>' +
+      '</div>' +
+      '<button type="button" class="ps-off" data-act="superset-clear" data-ex="' + exKey + '" aria-label="解除超级组配对">' +
+        '<span class="ps-x">✕</span><span>解除</span></button>' +
+    '</div>';
+  })() : '';
   const recos = presetPairsForDay(dayKey);
   const recoHTML = recos.length
     ? '<div class="reco-box"><div class="reco-title">⭐ 按训练科学推荐</div>' + recos.map(function (p) {
@@ -1974,17 +2272,20 @@ function supersetModalHTML(exKey) {
           '<span class="si-meta">' + esc(p.why) + '</span></button>';
       }).join('') + '</div>'
     : '';
-  const listHTML = sameDay.map(e2 => e2 && effEx(e2)).map(e2 =>
-    '<button type="button" class="swap-item' + (partner === e2.key ? ' current' : '') + '" data-act="superset-pick" data-ex="' + exKey + '" data-pair="' + e2.key + '">' +
-    '<span class="si-name">' + esc(e2.name) + (partner === e2.key ? ' <i class="cur">当前配对</i>' : '') + '</span>' +
-    '<span class="si-meta">' + esc(e2.kind) + ' · ' + esc(e2.pattern || '') + '</span></button>'
-  ).join('');
+  const listHTML = sameDay.map(e2 => e2 && effEx(e2)).map(e2 => {
+    const cur = partner === e2.key;
+    return '<button type="button" class="swap-item' + (cur ? ' current' : '') + '" data-act="superset-pick" data-ex="' + exKey + '" data-pair="' + e2.key + '">' +
+      '<span class="si-name">' + esc(e2.name) + (cur ? ' <i class="cur">当前配对 · 点此解除</i>' : '') + '</span>' +
+      '<span class="si-meta">' + esc(e2.kind) + ' · ' + esc(e2.pattern || '') + '</span></button>';
+  }).join('');
   return '<div class="modal-panel">' +
     '<div class="modal-head"><b>超级组配对 · ' + esc(ex.name) + '</b><div class="modal-head-r"><button type="button" class="modal-x" data-act="close-modal" aria-label="关闭">✕</button></div></div>' +
+    stateHTML +
     '<div class="swap-top"><div class="swap-tip">把两个动作绑成 <b>A1 / A2 交替做</b>：做完 A1 一组不休息（或只歇 30 秒）接 A2 一组，两样都完成为一轮。省时间，适合互不抢力的搭配（如推 + 拉）。配好后训练中完成一组会自动提示接下来去做谁；点卡片上的「↔ A1/A2」标签可直接跳到对方。</div></div>' +
     recoHTML +
     '<div class="swap-list">' + (listHTML || '<div class="swap-empty">当天没有其他力量动作可配对。</div>') + '</div>' +
-    (partner ? '<div class="swap-foot"><button type="button" class="reset-ex" data-act="superset-clear" data-ex="' + exKey + '">解除配对</button></div>' : '') +
+    (partner ? '<div class="swap-foot"><button type="button" class="btn danger ss-clear" data-act="superset-clear" data-ex="' + exKey + '">解除超级组配对</button>' +
+      '<div class="ss-clear-hint">解除后两个动作各做各的、互不打扰；随时可以重新配对。</div></div>' : '') +
     '</div>';
 }
 function openSupersetModal(exKey) {
@@ -2006,16 +2307,25 @@ function bindSuperset(a, b) {
 }
 function setSuperset(exKey, pairKey) {
   if (!pairKey) return;
+  /* 点列表里已经是搭档的那一项 = 想取消，直接解除，不必再去找解除按钮 */
+  if (supersetPartner(exKey) === pairKey) { clearSuperset(exKey); return; }
   bindSuperset(exKey, pairKey);
   save(); closeModal(); render();
   toast('已配对超级组：' + (findEx(exKey) || {}).name + ' ↔ ' + (findEx(pairKey) || {}).name);
 }
 function clearSuperset(exKey) {
   const p = state.supersets[exKey];
+  const nm = (findEx(exKey) || {}).name || exKey;
+  const pnm = p ? ((findEx(p) || {}).name || p) : '';
   delete state.supersets[exKey];
   if (p) delete state.supersets[p];
   save(); closeModal(); render();
-  toast('已解除配对');
+  if (!p) { toast('当前没有配对'); return; }
+  /* 解除是一步可逆操作：给 6 秒撤销窗口，误触不用重新走配对流程 */
+  toastAction('已解除配对：' + nm + ' ↔ ' + pnm, '撤销', function () {
+    bindSuperset(exKey, p); save(); render();
+    toast('已恢复配对');
+  });
 }
 /* 卡片上「↔ A1/A2」标签：编号按当天动作顺序，先出现的为 A1 */
 function supersetSelfLabel(exKey) {
@@ -2094,11 +2404,10 @@ function sessionSummaryHTML() {
   const vol = recs.reduce((n, r) => n + (Number(r.weight) || 0) * (Number(r.reps) || 0), 0);
   let heaviest = null;
   recs.forEach(r => { if (!heaviest || (Number(r.weight) || 0) > Number(heaviest.weight)) heaviest = r; });
-  /* 今日 PR：该组重量 > 此前（今天之前）历史最大 */
-  const prevMax = {};
-  state.records.filter(r => r.date < ui.today).forEach(r => { prevMax[r.exKey] = Math.max(prevMax[r.exKey] || 0, Number(r.weight) || 0); });
-  const prs = recs.filter(r => prevMax[r.exKey] && (Number(r.weight) || 0) > prevMax[r.exKey]);
-  const prHTML = prs.length ? prs.map(r => '<div class="ss-pr">🏆 ' + esc(r.exName) + ' ' + r.weight + ' kg × ' + r.reps + '<span>此前最大 ' + prevMax[r.exKey] + ' kg</span></div>').join('') : '';
+  /* 今日 PR：每个动作只报一条（取当天最佳组），口径与记录提示、周报完全一致。
+     v54 之前逐组判「重量 > 历史最大」，一个动作刷新 3 组就显示「3 项新纪录」。 */
+  const prs = prEventsForDate(ui.today);
+  const prHTML = prs.length ? prs.map(p => '<div class="ss-pr">' + esc(p.text) + '</div>').join('') : '';
   /* 组内掉次数：第一组 → 最后一组的次数掉幅。掉幅本身比总容量更能解释
      「下次该不该加重」：>35% 多半是组间休息被压缩或负荷偏高。 */
   const byEx = {};
@@ -2187,11 +2496,9 @@ function doneSummaryHTML() {
   const dur = (s.start && s.end) ? fmtDur(s.end - s.start) : (s.start ? '计时中' : '—');
   const vol = recs.reduce((n, r) => n + (Number(r.weight) || 0) * (Number(r.reps) || 0), 0);
   const volText = vol >= 1000 ? (Math.round(vol / 100) / 10) + ' t' : Math.round(vol) + ' kg';
-  const prevMax = {};
-  state.records.filter(r => r.date < ui.today).forEach(r => {
-    prevMax[r.exKey] = Math.max(prevMax[r.exKey] || 0, Number(r.weight) || 0);
-  });
-  const prs = recs.filter(r => prevMax[r.exKey] && (Number(r.weight) || 0) > prevMax[r.exKey]);
+  /* 与总结 / 提示 / 回看同一套判定：每个动作一条，不再逐组计数
+     （v54 这里也是逐组比重量，一个动作刷 3 组会显示「3 项新纪录」） */
+  const prs = prEventsForDate(ui.today);
   return '<div class="done-bar">' +
     '<div class="done-bar-h"><b>✓ 今天练完了</b><span>' + esc(dateLabel(ui.today)) + ' · 记录已保存</span></div>' +
     '<div class="done-bar-stats">' +
@@ -2202,7 +2509,7 @@ function doneSummaryHTML() {
       '<div><b>' + esc(dur) + '</b><span>训练时长</span></div>' +
     '</div>' +
     (prs.length ? '<div class="done-bar-pr">🏆 ' +
-      prs.slice(0, 3).map(r => esc(r.exName) + ' ' + r.weight + ' kg').join(' · ') +
+      prs.slice(0, 3).map(p => esc(p.exName) + ' ' + fmtKg(p.weight) + ' kg').join(' · ') +
       (prs.length > 3 ? ' 等 ' + prs.length + ' 项' : '') + '</div>' : '') +
     '<div class="done-bar-acts">' +
       '<button type="button" class="dbtn" data-act="open-summary">查看完整总结</button>' +
@@ -2687,7 +2994,9 @@ function trendSVG(ex) {
 function prHTML(ex) {
   const b = bestSetFor(ex.key);
   if (!b) return '';
-  return '<div class="pr">🏆 个人最佳：' + fmtKg(b.weight) + ' kg × ' + b.reps + ' 次' + (b.date ? '（' + dateLabel(b.date) + '）' : '') + '</div>';
+  const e = prE1RM(b.weight, b.reps);
+  return '<div class="pr">🏆 个人最佳：' + fmtKg(b.weight) + ' kg × ' + b.reps + ' 次' +
+    (e ? '（e1RM ' + fmtKg(e) + '）' : '') + (b.date ? '（' + dateLabel(b.date) + '）' : '') + '</div>';
 }
 
 /* ================= 训练科学：1RM 估算与建议重量 ================= */
@@ -2697,20 +3006,21 @@ function est1RM(weight, reps) {
   if (reps === 1) return Math.round(weight * 10) / 10;
   return Math.round(weight * (1 + reps / 30) * 10) / 10; // Epley 公式
 }
+/* 个人最佳 = 最佳组（按 e1RM 选）。v54 之前按「最大重量」选且同重量取先出现的组，
+   42×11 会顶掉 42×13，个人最佳显示的其实是那天的第一组。 */
 function bestSetFor(exKey) {
   const recs = state.records.filter(r => r.exKey === exKey && segMatches(r, exKey));
   if (!recs.length) return null;
   let best = null;
   recs.forEach(function (r) {
-    const v = Number(r.weight) || 0;
-    if (!best || v > (Number(best.weight) || 0)) best = r;
+    if (!best || prScore(r) > prScore(best)) best = r;
   });
   return best;
 }
 function oneRMFor(exKey) {
   const b = bestSetFor(exKey);
   if (!b) return null;
-  return est1RM(b.weight, b.reps);
+  return prE1RM(b.weight, b.reps) || est1RM(b.weight, b.reps);
 }
 function suggestWeight(exKey, ex) {
   const rm = oneRMFor(exKey);
@@ -2719,6 +3029,97 @@ function suggestWeight(exKey, ex) {
   let pct = 0.7;
   if (rir <= 1) pct = 0.85; else if (rir === 2) pct = 0.82; else if (rir === 3) pct = 0.78; else pct = 0.72;
   return Math.round(rm * pct * 2) / 2;
+}
+
+/* ================= 统一 PR 判定（v55） =================
+   v54 之前四处界面各判一套：今日总结 / 记录提示 / 回看页 / 周报比「最大重量」，
+   周期与平台期比 e1RM，小程序平台期还退化成「第一组重量」。同一份数据因此会
+   同时出现「🏆 新纪录」和「两周没进步，建议减量」，一个动作刷 3 组还会报 3 项。
+   现在统一成三条轨道，历史一律只取「同动作 + 同器械（segMatches）、今天之前」：
+   · 力量：reps ≤ 12 的组按 e1RM 比，超过历史最佳 0.5% 才算（Epley 12 次以上会高估）
+   · 最重：重量超过历史最重，文案说「最重一组」，不叫新纪录
+   · 次数：只在同一重量（0.5 kg 档）下比次数，跨重量不比；助力 / 自重动作只走这条
+   首次记录只建立基线，不报 PR。 */
+const PR_MAX_REPS = 12;
+const PR_TOL = 1.005;
+function prE1RM(weight, reps) {
+  const w = Number(weight), r = Number(reps);
+  if (!Number.isFinite(w) || !Number.isFinite(r) || w <= 0 || r <= 0 || r > PR_MAX_REPS) return 0;
+  return est1RM(w, r) || 0;
+}
+/* 同一动作内的排序分：e1RM 优先；自重 / 无负重记录退回「负重 + 次数」保证可比。
+   注意这里用不设 12 次上限的 est1RM —— 上限只决定「能不能算 PR」，
+   不该让 42×13 在挑最佳组时输给 42×11。 */
+function prScore(r) {
+  const w = Number(r.weight) || 0, rp = Number(r.reps) || 0;
+  if (w > 0 && rp > 0) {
+    const e = est1RM(w, rp);
+    if (e) return e;
+  }
+  return w + rp / 1000;
+}
+function prSlot(weight) { return Math.round((Number(weight) || 0) * 2) / 2; }
+function prBaseline(exKey, beforeDate, gearId) {
+  const hist = state.records.filter(r => r.exKey === exKey && r.date < beforeDate && segMatches(r, exKey, gearId));
+  let bestE = 0, maxW = 0;
+  const repsAt = {};
+  hist.forEach(function (r) {
+    const w = Number(r.weight) || 0, rp = Number(r.reps) || 0;
+    if (rp <= 0) return;
+    const e = prE1RM(w, rp);
+    if (e > bestE) bestE = e;
+    if (w > maxW) maxW = w;
+    const slot = prSlot(w);
+    if (rp > (repsAt[slot] || 0)) repsAt[slot] = rp;
+  });
+  return { bestE: bestE, maxW: maxW, repsAt: repsAt, n: hist.length };
+}
+function prJudge(exKey, beforeDate, weight, reps, gearId) {
+  const w = Number(weight) || 0, r = Number(reps) || 0;
+  const base = prBaseline(exKey, beforeDate, gearId);
+  const ev = { kind: '', base: base, e1rm: prE1RM(w, r), prev: 0 };
+  if (r <= 0 || !base.n) return ev;            // 首次记录只建立基线
+  const ex = findEx(exKey);
+  const assisted = ex ? isAssisted(ex) : false;  // 助力器械：加重是「减助力」，重量轨道会反着报
+  const bodyweight = w <= 0;
+  if (!assisted && !bodyweight && ev.e1rm && base.bestE && ev.e1rm > base.bestE * PR_TOL) {
+    ev.kind = 'e1rm'; ev.prev = base.bestE; return ev;
+  }
+  if (!assisted && !bodyweight && w > base.maxW) { ev.kind = 'weight'; ev.prev = base.maxW; return ev; }
+  const prevReps = base.repsAt[prSlot(w)] || 0;
+  if (prevReps && r > prevReps) { ev.kind = 'reps'; ev.prev = prevReps; }
+  return ev;
+}
+function prLine(exName, weight, reps, ev) {
+  const w = fmtKg(weight);
+  const head = ev.kind === 'e1rm' ? '🏆 力量新纪录'
+    : (ev.kind === 'weight' ? '🏆 最重一组' : '🏆 同重量次数新纪录');
+  const tail = ev.kind === 'e1rm' ? 'e1RM ' + fmtKg(ev.e1rm) + '，此前 ' + fmtKg(ev.prev)
+    : (ev.kind === 'weight' ? '此前最重 ' + fmtKg(ev.prev) + ' kg' : '此前同重量最多 ' + ev.prev + ' 次');
+  return head + '：' + exName + ' ' + w + ' kg × ' + reps + ' 次（' + tail + '）';
+}
+/* 某一天的 PR：每个动作只取最佳组判一次，供今日总结、回看页共用 */
+function prEventsForDate(date) {
+  const by = {};
+  state.records.filter(r => r.date === date).forEach(function (r) { (by[r.exKey] = by[r.exKey] || []).push(r); });
+  const out = [];
+  Object.keys(by).forEach(function (k) {
+    const ex = findEx(k);
+    const gid = ex ? ((effEx(ex, date) || {}).gearId || '') : '';
+    const list = by[k].filter(function (r) { return segMatches(r, k, gid); });
+    if (!list.length) return;
+    let rep = list[0];
+    list.forEach(function (r) { if (prScore(r) > prScore(rep)) rep = r; });
+    const ev = prJudge(k, date, rep.weight, rep.reps, gid);
+    if (!ev.kind) return;
+    const nm = rep.exName || (ex ? ex.name : k);
+    out.push({
+      exKey: k, exName: nm, setIndex: rep.setIndex,
+      weight: Number(rep.weight) || 0, reps: Number(rep.reps) || 0, ev: ev,
+      text: prLine(nm, Number(rep.weight) || 0, Number(rep.reps) || 0, ev),
+    });
+  });
+  return out;
 }
 
 function toast(msg) {
@@ -2849,7 +3250,7 @@ function closeMore() {
    现在只让 SW 检查更新 + 带时间戳重载（保留 sharecode 参数）绕开两层缓存；
    新版本由 SW 自身的 activate 正常淘汰旧 Cache，无需前端强删。
    重载前先写一份独立安全快照，即便极端情况下数据异常也能从「备份」页一键恢复。 */
-const APP_VERSION = 'v34';
+const APP_VERSION = 'v58';
 function appRefreshURL(base) {
   const src = base || (typeof window !== 'undefined' && window.location ? window.location.href : '');
   try {
@@ -2902,15 +3303,15 @@ function reviewHTML(date) {
   const vol = recs.reduce((n, r) => n + (Number(r.weight) || 0) * (Number(r.reps) || 0), 0);
   const byEx = {};
   recs.forEach(r => { (byEx[r.exKey] = byEx[r.exKey] || []).push(r); });
-  const prevMax = {};
-  state.records.filter(x => x.date < d).forEach(x => {
-    prevMax[x.exKey] = Math.max(prevMax[x.exKey] || 0, Number(x.weight) || 0);
-  });
+  /* PR 标：与总结 / 提示同一套判定，且每个动作最多一组。
+     v54 之前这里跨器械比最大重量，换机器后整屏 PR 会乱标。 */
+  const prSet = {};
+  prEventsForDate(d).forEach(p => { prSet[p.exKey + '#' + p.setIndex] = true; });
   const groups = Object.keys(byEx).map(k => {
     const list = byEx[k].sort((a, b) => a.setIndex - b.setIndex);
     const note = (state.notes && state.notes[k]) || '';
     const rows = list.map(r => {
-      const pr = prevMax[k] && Number(r.weight) > prevMax[k];
+      const pr = prSet[k + '#' + r.setIndex];
       const rir = (r.rir === undefined || r.rir === null) ? '' : (Number(r.rir) >= 5 ? '力竭' : 'RIR ' + r.rir);
       return '<div class="rv-set"><span class="rv-no">第' + esc(r.setIndex) + '组</span>' +
         '<span class="rv-val">' + esc(r.weight) + ' kg × ' + esc(r.reps) +
@@ -2971,7 +3372,6 @@ function view() {
   /* B：跨天提示在所有主页面都可见（用户可能停在历史 / 计划页过了午夜） */
   const banner = rolloverBannerHTML();
   if (ui.tab === 'history') return head + banner + '<div class="section-title">训练历史 · 最近 60 天（含有氧）</div>' + historyHTML();
-  if (ui.tab === 'diet') return head + banner + dietHTML();
   if (ui.tab === 'gear') return head + banner + gearHTML();
   if (ui.tab === 'cardio') return head + banner + cardioTabHTML();
   if (ui.tab === 'rules') return head + banner + rulesHTML();
@@ -2980,7 +3380,7 @@ function view() {
   if (ui.tab === 'plan') return head + banner + planEditorHTML();
   /* v24：非今天的训练日给醒目提示，并把整页标成只读预览 */
   const off = isOffDayView();
-  const body = (off ? offDayBannerHTML() : '') + dayTabsHTML() + trainedDayMismatchHTML() + reviewBarHTML() + todayHTML();
+  const body = (off ? offDayBannerHTML() : '') + dayTabsHTML() + nextWeekBarHTML() + trainedDayMismatchHTML() + reviewBarHTML() + todayHTML();
   return head + banner + (off ? '<div class="offday-view">' + body + '</div>' : body);
 }
 
@@ -3033,443 +3433,6 @@ function headerHTML() {
     '</div></div>';
 }
 
-/* ============================================================
-   饮食模块（第一批）：今日记录 + 食物库 + 目标 + 体重趋势
-   数据全部挂在 state.diet，随 JSON 备份 / 云同步整体带走；
-   体重直接复用 state.body，不另起一份。
-   ============================================================ */
-
-/* 食物库来自 foods.js（离线内置），找不到时给空表，保证 app 不崩 */
-function foodDB() { return (typeof FOOD_DB !== 'undefined' && Array.isArray(FOOD_DB)) ? FOOD_DB : []; }
-function foodById(id) { return foodDB().find(f => f.id === id) || null; }
-function foodCats() { return (typeof FOOD_CATS !== 'undefined' && Array.isArray(FOOD_CATS)) ? FOOD_CATS : []; }
-
-/* 当前体重：优先 state.body 最近一条，无则目标里的手填体重，再无则 0 */
-/* 只认合法日期，避免导入的脏数据（如 'bad-date'）在字符串排序里冒充最新体重 */
-function dietBodyList() {
-  return (state.body || []).filter(b => Number(b.weight) > 0 && /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') && Number.isFinite(new Date(b.date + 'T00:00:00').getTime()));
-}
-function dietWeight() {
-  const list = dietBodyList();
-  if (list.length) {
-    const last = list.slice().sort((a, b) => a.date < b.date ? 1 : -1)[0];
-    return Number(last.weight);
-  }
-  const g = (state.diet && state.diet.goal) || {};
-  return Number(g.weight) || 0;
-}
-/* 目标是否可用：身高 / 年龄 / 体重齐全才算得出 TDEE */
-function dietGoalReady() {
-  const g = (state.diet && state.diet.goal) || {};
-  return Number(g.height) > 0 && Number(g.age) > 0 && dietWeight() > 0;
-}
-/* Mifflin-St Jeor：BMR = 10w + 6.25h - 5a + (男 +5 / 女 -161) */
-function dietBMR() {
-  const g = (state.diet && state.diet.goal) || {};
-  const w = dietWeight(), h = Number(g.height) || 0, a = Number(g.age) || 0;
-  if (!(w > 0 && h > 0 && a > 0)) return 0;
-  return 10 * w + 6.25 * h - 5 * a + (g.sex === 'f' ? -161 : 5);
-}
-function dietTDEE() {
-  const g = (state.diet && state.diet.goal) || {};
-  return Math.round(dietBMR() * (Number(g.activity) || 1.55));
-}
-/* 今日是训练日还是休息日：沿用现有 planForDate 的跳过 / 手动类型规则 */
-function dietIsTrainDay(dateStr) {
-  try {
-    const p = planForDate(dateStr || ui.today);
-    return !p.skipped && !p.rest;
-  } catch (e) { return false; }
-}
-/* 每日目标。训练日碳水略高、休息日压回；周热量按 rate（kg/周）微调，
-   蛋白 / 脂肪按体重固定，碳水吃满剩余热量。返回中位与估算标记无关。 */
-function dietTargets(dateStr) {
-  const g = Object.assign({}, DIET_GOAL_DEFAULT, (state.diet && state.diet.goal) || {});
-  const w = dietWeight();
-  const train = dietIsTrainDay(dateStr);
-  const tdee = dietTDEE();
-  if (!tdee) return null;
-  /* 每周 0.25 kg ≈ 每日 ±250 kcal（1 kg 脂肪≈7700 kcal，7700*0.25/7≈275） */
-  const rateKcal = Math.round((Number(g.rate) || 0) * 1100);
-  let kcal = tdee + rateKcal + (train ? 100 : -100);
-  const protein = Math.round(w * (Number(g.proteinPerKg) || 1.8));
-  const fat = Math.round(w * (Number(g.fatPerKg) || 0.9));
-  /* 蛋白 / 脂肪是硬指标：热量下限不能低于两者之和，否则碳水被挤成 0、显示的目标自相矛盾 */
-  kcal = Math.max(1200, Math.round(protein * 4 + fat * 9 + 100), Math.round(kcal));
-  const carb = Math.max(0, Math.round((kcal - protein * 4 - fat * 9) / 4));
-  return { kcal: kcal, p: protein, c: carb, f: fat, tdee: tdee, train: train, w: w };
-}
-
-/* 当天饮食日志：state.diet.log[date] = [{ id, fid, name, cat, grams, kcal, p, c, f, acc, err, meal, ts }] */
-function dietDay(dateStr) {
-  const log = (state.diet && state.diet.log) || {};
-  return Array.isArray(log[dateStr]) ? log[dateStr] : [];
-}
-function dietWriteDay(dateStr, arr) {
-  state.diet = state.diet || {};
-  state.diet.log = state.diet.log || {};
-  if (arr.length) state.diet.log[dateStr] = arr;
-  else delete state.diet.log[dateStr];
-  save();
-}
-/* 估算项热量区间：中位 ± err，下限不低于 0 */
-function dietEntryRange(e) {
-  const err = Number(e.err) || 0;
-  return err ? [Math.max(0, e.kcal - err), e.kcal + err] : [e.kcal, e.kcal];
-}
-function dietTotals(dateStr) {
-  const day = dietDay(dateStr);
-  const t = { kcal: 0, lo: 0, hi: 0, p: 0, c: 0, f: 0, n: day.length };
-  day.forEach(e => {
-    const r = dietEntryRange(e);
-    t.kcal += Number(e.kcal) || 0; t.lo += r[0]; t.hi += r[1];
-    t.p += Number(e.p) || 0; t.c += Number(e.c) || 0; t.f += Number(e.f) || 0;
-  });
-  t.kcal = Math.round(t.kcal); t.lo = Math.round(t.lo); t.hi = Math.round(t.hi);
-  t.p = Math.round(t.p); t.c = Math.round(t.c); t.f = Math.round(t.f);
-  return t;
-}
-/* 最近吃过：按 ts 倒序取不同食物 id */
-function dietRecent(limit) {
-  const all = [];
-  Object.keys((state.diet && state.diet.log) || {}).forEach(d => {
-    (state.diet.log[d] || []).forEach(e => all.push(e));
-  });
-  all.sort((a, b) => (b.ts || 0) - (a.ts || 0));
-  const seen = {}, out = [];
-  all.forEach(e => { if (e.fid && !seen[e.fid]) { seen[e.fid] = 1; out.push(e.fid); } });
-  return out.slice(0, limit || 12);
-}
-/* 常吃组合：state.diet.favs = [{ id, name, items:[{fid,grams,meal}], ts }] */
-function dietFavs() { return (state.diet && Array.isArray(state.diet.favs)) ? state.diet.favs : []; }
-
-/* ---------- 记录 / 删除 ---------- */
-function dietAddEntry(fid, grams, meal, dateStr) {
-  const food = foodById(fid);
-  if (!food || !(Number(grams) > 0) || Number(grams) > 5000) return false;
-  const g = Number(grams);
-  const ratio = g / 100;
-  state.diet = state.diet || {};
-  const arr = dietDay(dateStr).slice();
-  arr.push({
-    id: 'de' + Date.now() + Math.random().toString(36).slice(2, 6),
-    fid: food.id, name: food.name, cat: food.cat, grams: g,
-    kcal: Math.round(food.kcal * ratio), p: Math.round(food.p * ratio * 10) / 10,
-    c: Math.round(food.c * ratio * 10) / 10, f: Math.round(food.f * ratio * 10) / 10,
-    acc: food.acc, err: Math.round(food.err * ratio), meal: meal, ts: Date.now(),
-  });
-  dietWriteDay(dateStr, arr);
-  return true;
-}
-function dietDelEntry(entryId, dateStr) {
-  const arr = dietDay(dateStr).filter(e => e.id !== entryId);
-  dietWriteDay(dateStr, arr);
-}
-
-/* ---------- 食物选择弹层（搜索 / 分类 / 常吃 / 最近；选份量后入账） ---------- */
-function openDietPicker(meal) {
-  ui.diet = ui.diet || {};
-  ui.diet.pickMeal = meal || 'breakfast';
-  ui.diet.query = '';
-  ui.diet.cat = '';
-  ui.diet.pickFid = '';
-  renderDietPicker();
-}
-function renderDietPicker() {
-  const d = ui.diet || {}, modal = document.getElementById('modal');
-  if (!modal) return;
-  if (d.pickFid) { renderDietPortion(); return; }
-  modal.innerHTML = '<div class="modal-mask" data-act="close-modal"></div><div class="modal-panel diet-picker">' +
-    '<div class="modal-head"><b>记一笔 · ' + esc((DIET_MEALS.find(m => m.key === d.pickMeal) || {}).name || '') + '</b>' +
-    '<div class="modal-head-r"><button type="button" class="modal-x" data-act="close-modal" aria-label="关闭">✕</button></div></div>' +
-    '<div class="form">' +
-    '<input class="exf" id="dietSearch" type="search" placeholder="搜食物名，如 米饭 / 鸡胸 / 拿铁" value="' + esc(d.query || '') + '">' +
-    '<div id="dietResult"></div>' +
-    '<p class="form-note">「估」= 外卖 / 家常菜没有可靠每 100g 数据，给的是区间中位，只作参考。称重食材更准。</p>' +
-    '</div></div>';
-  renderDietList();
-  modal.classList.remove('hidden');
-  const inp = document.getElementById('dietSearch');
-  if (inp) inp.focus();
-}
-/* 只刷新结果区。若重建 input 本身，iOS 中文输入法会在每次 input 事件丢掉拼音组合状态。 */
-function renderDietList() {
-  const d = ui.diet || {}, box = document.getElementById('dietResult');
-  if (!box) return;
-  const q = String(d.query || '').trim().toLowerCase();
-  const cats = foodCats();
-  let list = foodDB();
-  if (d.cat) list = list.filter(f => f.cat === d.cat);
-  if (q) list = list.filter(f => f.name.toLowerCase().indexOf(q) >= 0 || f.id.toLowerCase().indexOf(q) >= 0);
-  if (!d.cat && !q) {
-    /* 默认显示：最近吃过优先，其余按库顺序，控制首屏长度 */
-    const recentIds = dietRecent(10);
-    const rset = {}; recentIds.forEach(id => rset[id] = 1);
-    list = list.slice().sort((a, b) => (rset[b.id] ? 1 : 0) - (rset[a.id] ? 1 : 0));
-  }
-  const recent = dietRecent(10), favs = dietFavs();
-  const catChips = '<div class="diet-chips">' +
-    '<button type="button" class="diet-chip' + (!d.cat ? ' on' : '') + '" data-act="diet-cat" data-cat="">全部</button>' +
-    cats.map(c => '<button type="button" class="diet-chip' + (d.cat === c ? ' on' : '') + '" data-act="diet-cat" data-cat="' + esc(c) + '">' + esc(c) + '</button>').join('') + '</div>';
-  const rows = list.length ? list.slice(0, 200).map(f =>
-    '<button type="button" class="diet-food" data-act="diet-pick" data-fid="' + esc(f.id) + '">' +
-    '<span class="df-n">' + esc(f.name) + (f.acc === 'e' ? '<i class="df-est">估</i>' : '') + '</span>' +
-    '<span class="df-k">' + (f.acc === 'e' ? Math.max(0, f.kcal - f.err) + '–' + (f.kcal + f.err) : f.kcal) + ' kcal/100g</span></button>').join('')
-    : '<div class="empty" style="padding:16px 0">没找到。换个词，或点分类浏览。</div>';
-  let favHtml = '';
-  if (favs.length && !q && !d.cat) {
-    favHtml = '<div class="section-title" style="margin-top:12px">常吃组合 · 一键整餐</div><div class="diet-chips">' +
-      favs.map(fv => '<span class="diet-fav"><button type="button" class="diet-chip" data-act="diet-fav-use" data-id="' + esc(fv.id) + '">▶ ' + esc(fv.name) + '</button>' +
-        '<button type="button" class="diet-fav-x" data-act="diet-fav-del" data-id="' + esc(fv.id) + '" aria-label="删除">✕</button></span>').join('') + '</div>';
-  }
-  const recentHtml = (recent.length && !q && !d.cat)
-    ? '<div class="section-title" style="margin-top:12px">最近吃过</div><div class="diet-chips">' + recent.map(id => {
-        const f = foodById(id); return f ? '<button type="button" class="diet-chip" data-act="diet-pick" data-fid="' + esc(f.id) + '">' + esc(f.name) + '</button>' : '';
-      }).join('') + '</div>' : '';
-  box.innerHTML = catChips + favHtml + recentHtml +
-    '<div class="section-title" style="margin-top:12px">食物库 · ' + list.length + ' 项</div>' +
-    '<div class="diet-foodlist">' + rows + '</div>';
-}
-
-function renderDietPortion() {
-  const d = ui.diet || {}, modal = document.getElementById('modal');
-  const f = foodById(d.pickFid);
-  if (!f || !modal) { renderDietPicker(); return; }
-  const gramsOptions = f.portions || [{ label: '100g', g: 100 }];
-  const chosen = Number(d.grams) || gramsOptions[0].g;
-  const ratio = chosen / 100;
-  const kc = Math.round(f.kcal * ratio);
-  const kcalTxt = f.acc === 'e' ? '约 ' + Math.max(0, kc - Math.round(f.err * ratio)) + '–' + (kc + Math.round(f.err * ratio)) : String(kc);
-  modal.innerHTML = '<div class="modal-mask" data-act="diet-back-pick"></div><div class="modal-panel">' +
-    '<div class="modal-head"><b>' + esc(f.name) + '</b><div class="modal-head-r"><button type="button" class="modal-x" data-act="diet-back-pick" aria-label="返回">✕</button></div></div>' +
-    '<div class="form">' +
-    '<div class="form-tip">每 100g：' + f.kcal + ' kcal · 蛋白 ' + f.p + 'g · 碳水 ' + f.c + 'g · 脂肪 ' + f.f + 'g' + (f.acc === 'e' ? '（估算 ±' + f.err + '）' : '（称重准确）') + '</div>' +
-    '<div class="section-title">选份量</div><div class="diet-chips">' + gramsOptions.map(o =>
-      '<button type="button" class="diet-chip' + (chosen === o.g ? ' on' : '') + '" data-act="diet-grams" data-g="' + o.g + '">' + esc(o.label) + ' · ' + o.g + 'g</button>').join('') + '</div>' +
-    fld('自定义克数（g）', 'dietGram', String(chosen), 'number', 'inputmode="decimal" min="1" max="5000" step="1"') +
-    '<div class="diet-total-box"><b>' + kcalTxt + ' kcal</b><span>蛋白 ' + fmtKg(f.p * ratio) + 'g · 碳水 ' + fmtKg(f.c * ratio) + 'g · 脂肪 ' + fmtKg(f.f * ratio) + 'g</span></div>' +
-    '<div class="form-actions"><button type="button" class="fbtn" data-act="diet-back-pick">返回</button>' +
-    '<button type="button" class="fbtn primary" data-act="diet-confirm">加入' + esc((DIET_MEALS.find(m => m.key === d.pickMeal) || {}).name || '') + '</button></div>' +
-    '</div></div>';
-  modal.classList.remove('hidden');
-}
-
-/* ---------- 目标设置弹层 ---------- */
-function openDietGoalForm() {
-  const g = Object.assign({}, DIET_GOAL_DEFAULT, (state.diet && state.diet.goal) || {});
-  const modal = document.getElementById('modal');
-  modal.innerHTML = '<div class="modal-mask" data-act="close-modal"></div><div class="modal-panel">' +
-    '<div class="modal-head"><b>营养目标</b><div class="modal-head-r"><button type="button" class="modal-x" data-act="close-modal" aria-label="关闭">✕</button></div></div>' +
-    '<div class="form">' +
-    '<div class="form-tip">用 Mifflin-St Jeor 估算静息代谢，再乘活动系数得 TDEE。体重优先取「身体」页最近一次记录，没记过可在下面手填。</div>' +
-    '<div class="fld-row">' +
-    '<label class="fld"><span>性别</span><select class="exf" data-f="sex"><option value="m"' + (g.sex === 'm' ? ' selected' : '') + '>男</option><option value="f"' + (g.sex === 'f' ? ' selected' : '') + '>女</option></select></label>' +
-    fld('年龄', 'age', g.age, 'number', 'inputmode="numeric" min="14" max="100"') +
-    '</div>' +
-    '<div class="fld-row">' +
-    fld('身高（cm）', 'height', g.height, 'number', 'inputmode="decimal" min="120" max="230"') +
-    fld('体重（kg，可选）', 'weight', g.weight || '', 'number', 'inputmode="decimal" min="30" max="250"') +
-    '</div>' +
-    '<label class="fld"><span>活动水平</span><select class="exf" data-f="activity">' + DIET_ACTIVITY.map(a =>
-      '<option value="' + a.v + '"' + (Number(g.activity) === a.v ? ' selected' : '') + '>' + a.label + '</option>').join('') + '</select></label>' +
-    '<div class="fld-row">' +
-    fld('蛋白 g/kg', 'proteinPerKg', g.proteinPerKg, 'number', 'inputmode="decimal" min="1" max="3" step="0.1"') +
-    fld('脂肪 g/kg', 'fatPerKg', g.fatPerKg, 'number', 'inputmode="decimal" min="0.4" max="2" step="0.1"') +
-    '</div>' +
-    '<label class="fld"><span>每周体重变化（kg，增肌 0.2—0.4，减脂填负数）</span>' +
-    '<input class="exf" data-f="rate" type="number" inputmode="decimal" min="-1" max="1" step="0.05" value="' + esc(g.rate) + '"></label>' +
-    '<div class="form-actions"><button type="button" class="fbtn" data-act="close-modal">取消</button>' +
-    '<button type="button" class="fbtn primary" data-act="diet-goal-save">保存</button></div>' +
-    '</div></div>';
-  modal.classList.remove('hidden');
-}
-function saveDietGoal() {
-  const modal = document.getElementById('modal');
-  const get = f => { const el = modal.querySelector('[data-f="' + f + '"]'); return el ? String(el.value).trim() : ''; };
-  const wRaw = get('weight');
-  state.diet = state.diet || {};
-  state.diet.goal = {
-    sex: get('sex') === 'f' ? 'f' : 'm',
-    age: Math.max(14, Math.min(100, Number(get('age')) || 30)),
-    height: Math.max(120, Math.min(230, Number(get('height')) || 0)),
-    /* 体重是可选字段：留空必须是 0（回退到身体页记录），不能默认 30kg 把 TDEE 算废 */
-    weight: wRaw && Number.isFinite(Number(wRaw)) && Number(wRaw) > 0 ? Math.max(30, Math.min(250, Number(wRaw))) : 0,
-    activity: Number(get('activity')) || 1.55,
-    proteinPerKg: Math.max(1, Math.min(3, Number(get('proteinPerKg')) || 1.8)),
-    fatPerKg: Math.max(0.4, Math.min(2, Number(get('fatPerKg')) || 0.9)),
-    rate: Math.max(-1, Math.min(1, Number(get('rate')) || 0)),
-  };
-  state.diet.goalSet = true;
-  save(); closeModal(); render();
-  toast('营养目标已保存');
-}
-
-/* ---------- 存为常吃组合 ---------- */
-function openDietFavForm(meal) {
-  const day = dietDay(ui.today).filter(e => e.meal === meal);
-  if (!day.length) { toast('这一餐还没有食物'); return; }
-  const nameDefault = (DIET_MEALS.find(m => m.key === meal) || {}).name || '常吃';
-  const modal = document.getElementById('modal');
-  modal.innerHTML = '<div class="modal-mask" data-act="close-modal"></div><div class="modal-panel">' +
-    '<div class="modal-head"><b>存为常吃组合</b><div class="modal-head-r"><button type="button" class="modal-x" data-act="close-modal" aria-label="关闭">✕</button></div></div>' +
-    '<div class="form"><div class="form-tip">把这一餐的 ' + day.length + ' 项存成一组，以后一键整餐入账。</div>' +
-    fld('组合名称', 'favName', nameDefault, 'text', 'maxlength="20"') +
-    '<div class="form-actions"><button type="button" class="fbtn" data-act="close-modal">取消</button>' +
-    '<button type="button" class="fbtn primary" data-act="diet-fav-save" data-meal="' + esc(meal) + '">保存</button></div></div></div>';
-  modal.classList.remove('hidden');
-}
-function saveDietFav(meal) {
-  const modal = document.getElementById('modal');
-  const el = modal.querySelector('[data-f="favName"]');
-  const name = el ? String(el.value).trim() : '';
-  const items = dietDay(ui.today).filter(e => e.meal === meal).map(e => ({ fid: e.fid, grams: e.grams, meal: e.meal }));
-  if (!items.length) { toast('这一餐还没有食物'); return; }
-  state.diet = state.diet || {};
-  state.diet.favs = dietFavs();
-  state.diet.favs.push({ id: 'fv' + Date.now(), name: name || '常吃组合', items: items, ts: Date.now() });
-  save(); closeModal(); render();
-  toast('已存为常吃组合');
-}
-function useDietFav(id) {
-  const fv = dietFavs().find(f => f.id === id);
-  if (!fv) return;
-  const total = (fv.items || []).length;
-  let n = 0;
-  (fv.items || []).forEach(it => { if (dietAddEntry(it.fid, it.grams, it.meal || 'snack', ui.today)) n++; });
-  ui.diet = ui.diet || {}; ui.diet.pickFid = '';
-  renderDietList(); render();
-  /* 食物库升级后旧组合可能引用失效 id：不能静默跳过还报「已记入」 */
-  toast(n === total ? '已记入「' + fv.name + '」'
-    : n ? '只记入 ' + n + '/' + total + ' 项，其余食物已失效，请重存组合'
-      : '组合里的食物已失效，请重存一次');
-}
-function delDietFav(id) {
-  state.diet.favs = dietFavs().filter(f => f.id !== id);
-  save(); renderDietList(); render();
-}
-
-/* ---------- 体重 7 日移动平均曲线（复用 state.body） ---------- */
-function dietWeightMA() {
-  const list = dietBodyList().slice().sort((a, b) => a.date < b.date ? -1 : 1);
-  if (!list.length) return { pts: [], list: [], labels: '', min: 0, max: 0, weeks: [] };
-  const vals = list.map(b => Number(b.weight));
-  const ma = vals.map((_, i) => {
-    const d = new Date(list[i].date + 'T00:00:00');
-    let sum = 0, n = 0;
-    list.forEach((b, j) => {
-      const bd = new Date(b.date + 'T00:00:00');
-      const days = (d - bd) / 86400000;
-      if (days >= 0 && days <= 6) { sum += Number(b.weight); n++; }
-    });
-    return n ? sum / n : vals[i];
-  });
-  /* 每周一个采样点：取每个自然周最后一条移动均值 */
-  const weeks = [];
-  let cur = '';
-  ma.forEach((v, i) => {
-    const wk = mondayOf(new Date(list[i].date + 'T00:00:00'));
-    if (wk !== cur) { cur = wk; weeks.push({ date: list[i].date, v: v }); }
-    else weeks[weeks.length - 1] = { date: list[i].date, v: v };
-  });
-  return { pts: ma, list: list, weeks: weeks, min: Math.min.apply(null, ma), max: Math.max.apply(null, ma) };
-}
-function dietWeightChartHTML() {
-  const info = dietWeightMA();
-  if (info.list.length < 2) return '<div class="empty" style="padding:18px 0">记录 2 次以上体重后，这里画出 7 日移动平均曲线。</div>';
-  const W = 320, H = 130, pad = 24;
-  const vals = info.pts;
-  const min = info.min - 0.4, max = info.max + 0.4, span = (max - min) || 1;
-  const xs = vals.map((_, i) => pad + i * (W - 2 * pad) / Math.max(1, vals.length - 1));
-  const ys = vals.map(v => H - pad - (v - min) / span * (H - 2 * pad));
-  const pts = xs.map((x, i) => x.toFixed(1) + ',' + ys[i].toFixed(1)).join(' ');
-  const area = 'M' + xs[0].toFixed(1) + ',' + (H - pad) + ' L' + pts.replace(/ /g, ' L') + ' L' + xs[xs.length - 1].toFixed(1) + ',' + (H - pad) + ' Z';
-  const dots = xs.map((x, i) => '<circle cx="' + x.toFixed(1) + '" cy="' + ys[i].toFixed(1) + '" r="2.4" fill="#3B6FE0"/>').join('');
-  let rateTxt = '';
-  if (info.weeks.length >= 2) {
-    const lastW = info.weeks[info.weeks.length - 1], prevW = info.weeks[info.weeks.length - 2];
-    /* 中间断记几周时，两个采样点的差不是「一周」的变化；按实际天数折算，否则会误判增 / 减脂速率 */
-    const days = (new Date(lastW.date + 'T00:00:00') - new Date(prevW.date + 'T00:00:00')) / 86400000;
-    const gap = Math.max(1, days / 7);
-    const delta = Math.round((lastW.v - prevW.v) / gap * 100) / 100;
-    const g = Object.assign({}, DIET_GOAL_DEFAULT, (state.diet && state.diet.goal) || {});
-    const target = Number(g.rate) || 0;
-    const ok = Math.abs(delta - target) <= 0.15;
-    rateTxt = '<div class="diet-rate">周均 <b>' + (delta > 0 ? '+' : '') + fmtKg(delta) + ' kg</b>' +
-      (gap > 1.5 ? '（跨 ' + fmtKg(Math.round(gap * 10) / 10) + ' 周）' : '') +
-      ' · 目标 ' + (target > 0 ? '+' : '') + fmtKg(target) + ' kg/周 · ' +
-      (ok ? '<span class="ok">在轨</span>' : '<span class="warn">' + (delta > target ? '偏快，考虑减 100 kcal' : '偏慢，考虑加 100 kcal') + '</span>') + '</div>';
-  }
-  return '<div class="stat-card"><div class="stat-h">体重趋势 · 7 日移动平均</div>' +
-    '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="' + H + '">' +
-    '<path d="' + area + '" fill="rgba(59,111,224,0.12)"/><polyline points="' + pts + '" fill="none" stroke="#3B6FE0" stroke-width="2"/>' + dots +
-    '<text x="' + pad + '" y="12" font-size="9" fill="#8A94A6">' + info.list[0].date.slice(5) + '</text>' +
-    '<text x="' + (W - pad) + '" y="12" font-size="9" fill="#8A94A6" text-anchor="end">' + info.list[info.list.length - 1].date.slice(5) + '</text></svg></div>' + rateTxt;
-}
-
-/* ---------- 饮食页主体 ---------- */
-function dietHTML() {
-  const dateStr = ui.today;
-  const day = dietDay(dateStr);
-  const tot = dietTotals(dateStr);
-  const target = dietTargets(dateStr);
-  const train = dietIsTrainDay(dateStr);
-  const g = Object.assign({}, DIET_GOAL_DEFAULT, (state.diet && state.diet.goal) || {});
-  const ready = dietGoalReady();
-
-  /* 目标卡 */
-  let goalHTML;
-  if (!ready) {
-    const saved = !!(state.diet && state.diet.goalSet);
-    goalHTML = '<div class="card"><div class="diet-goal-t">' + (saved ? '目标还缺体重' : '还没设营养目标') + '</div>' +
-      '<div class="form-tip">' + (saved
-        ? '身高 / 年龄已保存，但还没有可用体重。去「身体」页记一次晨重，或在目标里补填体重，就能算出 TDEE。'
-        : '填身高 / 年龄 / 活动水平，就能按体重算 TDEE 和每天该吃多少。体重会优先取「身体」页的最近记录。') + '</div>' +
-      '<button type="button" class="btn" data-act="diet-goal" style="margin-top:10px">' + (saved ? '补填体重' : '设置营养目标') + '</button></div>';
-  } else {
-    goalHTML = '<div class="card"><div class="diet-goal-t">今日目标 <span class="diet-tag ' + (train ? 'train' : 'rest') + '">' + (train ? '训练日 · 碳水偏高' : '休息日 · 碳水压回') + '</span>' +
-      '<button type="button" class="hbtn" data-act="diet-goal" style="float:right">改目标</button></div>' +
-      '<div class="diet-targets"><div><b>' + target.kcal + '</b><span>kcal</span></div>' +
-      '<div><b>' + target.p + '</b><span>蛋白 g</span></div>' +
-      '<div><b>' + target.c + '</b><span>碳水 g</span></div>' +
-      '<div><b>' + target.f + '</b><span>脂肪 g</span></div></div>' +
-      '<div class="form-tip">TDEE ' + target.tdee + ' kcal · 体重 ' + fmtKg(target.w) + ' kg · 蛋白 ' + g.proteinPerKg + ' g/kg、脂肪 ' + g.fatPerKg + ' g/kg、每周 ' + (g.rate > 0 ? '+' : '') + g.rate + ' kg</div></div>';
-  }
-
-  /* 累计进度 */
-  const kcalTarget = target ? target.kcal : 0;
-  const pct = kcalTarget ? Math.min(100, Math.round(tot.kcal / kcalTarget * 100)) : 0;
-  const kcalTxt = tot.hi > tot.lo ? (tot.lo + '–' + tot.hi) : String(tot.kcal);
-  const macroBar = target ? '<div class="diet-macros">' +
-    '<span>蛋白 ' + tot.p + ' / ' + target.p + ' g</span><span>碳水 ' + tot.c + ' / ' + target.c + ' g</span><span>脂肪 ' + tot.f + ' / ' + target.f + ' g</span></div>' : '';
-  const totalHTML = '<div class="card diet-summary"><div class="diet-goal-t">今日累计 <span class="diet-kcal">' + kcalTxt + ' kcal</span></div>' +
-    (kcalTarget ? '<div class="bar"><i style="width:' + pct + '%"></i></div><div class="diet-pct">' + pct + '% / 目标 ' + kcalTarget + ' kcal</div>' : '') +
-    macroBar + (tot.n ? '' : '<div class="form-tip">还没有记录。点下面任一餐的「＋」开始。</div>') + '</div>';
-
-  /* 四餐 */
-  const mealsHTML = DIET_MEALS.map(m => {
-    const items = day.filter(e => e.meal === m.key);
-    const mKcal = items.reduce((n, e) => n + (Number(e.kcal) || 0), 0);
-    const mErr = items.reduce((n, e) => n + (Number(e.err) || 0), 0);
-    const mTxt = mErr ? (Math.max(0, mKcal - mErr) + '–' + (mKcal + mErr)) : String(Math.round(mKcal));
-    const rows = items.length ? items.map(e => {
-      const r = dietEntryRange(e);
-      const ek = r[0] !== r[1] ? (r[0] + '–' + r[1]) : e.kcal;
-      return '<div class="hrow"><span class="hn">' + esc(e.name) + ' <small>' + e.grams + 'g' + (e.acc === 'e' ? ' · 估' : '') + '</small></span>' +
-        '<span class="hv">' + ek + ' kcal <button type="button" class="hbtn" data-act="diet-del" data-id="' + esc(e.id) + '">删</button></span></div>';
-    }).join('') : '<div class="diet-empty-meal">未记录</div>';
-    return '<div class="card diet-meal"><div class="diet-goal-t">' + m.name + ' <span class="diet-meal-kcal">' + mTxt + ' kcal</span>' +
-      '<span class="diet-meal-actions"><button type="button" class="hbtn" data-act="diet-picker" data-meal="' + m.key + '">＋ 加食物</button>' +
-      '<button type="button" class="hbtn" data-act="diet-fav-form" data-meal="' + m.key + '">存常吃</button></span></div>' + rows + '</div>';
-  }).join('');
-
-  /* 体重趋势 */
-  const weightHTML = '<div class="section-title">体重趋势（与训练 / 热量对照看）</div>' + dietWeightChartHTML() +
-    '<button type="button" class="hbtn" data-act="open-more" data-tab="body" style="margin-bottom:8px">去「身体」页记录晨重 ›</button>';
-
-  const note = '<p class="form-note">估算类只给区间，不假装精确；称重食材 + 固定份量才准。拍照识别误差太大，不做。目标是参考起点，按 2—3 周体重趋势微调。</p>';
-  return '<div class="section-title">饮食 · ' + dateLabel(dateStr) + '</div>' + goalHTML + totalHTML +
-    '<div class="section-title">今日四餐</div>' + mealsHTML + weightHTML + note;
-}
 
 /* 日期栏后缀：✎ = 手动改过类型（原来写「· 手」，容易被当成手臂日）；
    跳 = 已跳过；→ = 顺延。有特殊标记时才显示一行图例，避免平时占高度。 */
@@ -3493,6 +3456,145 @@ function dayTabsHTML() {
     ? '<div class="daytabs-legend"><span><i>✎</i> 手动调整</span><span><i>跳</i> 已跳过</span><span><i>→</i> 顺延</span></div>'
     : '';
   return '<div class="daytabs">' + rows.map(r => r.html).join('') + '</div>' + legend;
+}
+
+/* ================= ⑨ 下周安排预览 =================
+   只读投影：把「下周一到周日」按现有派生逻辑算一遍——周几练什么、哪些器械被
+   周期轮换顶替、那天几组、是不是减量周——不写 state、不改计划、不进备份。
+
+   有两处不能直接复用现成函数，必须自己投影：
+   1) blockInfo 碰到「这一周还没有记录」会回退一周（这是给周一早上打开用的），
+      套到「下周」上就会少算一格。这里先 +1，再套同一套阶段规则。
+   2) setCount 内部的 blockAddFor / deloadActive 也走 blockInfo，所以下周的组数
+      必须用投影后的 info 自己算，否则加组与减量会显示成本周的。 */
+function nextWeekBlockInfo(ws) {
+  const base = trainedWeeksEndingAt(ws);   // 到本周为止连续训练了几周（本周未练则回退到上周）
+  if (!base) return null;                  // 一条记录都没有：周期位置无从谈起
+  const n = base + 1;                      // 下周 = 再往后一周
+  const idx = (n - 1) % BLOCK_WEEKS;
+  const last = idx === BLOCK_WEEKS - 1;
+  const skipped = !!(state.blockSkip && state.blockSkip[ws]);
+  const forced = !!(state.deload && state.deload[ws]);
+  const skipDeload = !!(state.deloadSkip && state.deloadSkip[ws]);
+  const extended = !!(state.blockExtend && state.blockExtend[ws]) && last;
+  const keepPeak = last && skipped && !forced && !extended;
+  return {
+    ws: ws, week: idx + 1, totalWeeks: n, last: last,
+    stage: BLOCK_STAGES[idx], skipped: skipped, extended: extended, forced: forced,
+    add: forced ? 0 : (skipped ? (keepPeak ? BLOCK_STAGES[BLOCK_WEEKS - 2].add : 0)
+      : (extended ? BLOCK_STAGES[BLOCK_WEEKS - 2].add : BLOCK_STAGES[idx].add)),
+    deload: forced || (last && !skipped && !skipDeload && !extended),
+  };
+}
+function nextWeekAddFor(exKey, ds, info) {
+  if (!info || !info.add) return 0;
+  const list = compoundListOfDay(ds);
+  for (let i = 0; i < list.length && i < info.add; i++) if (list[i].key === exKey) return 1;
+  return 0;
+}
+function nextWeekSets(ex, ds, info) {
+  let n = ex.sets + nextWeekAddFor(ex.key, ds, info);
+  if (info && info.deload) n = Math.max(1, Math.round(n * 0.7));
+  return n;
+}
+function nextWeekSummary() {
+  const ws = weekStartOf(shiftDay(ui.today, 7));
+  const dates = weekDatesFor(ws);
+  const info = nextWeekBlockInfo(ws);
+  let total = 0, cardioCount = 0, rotated = 0;
+  const days = dates.map(function (d) {
+    const ds = todayStr(d);
+    const pp = planForDate(ds);
+    const day = pp.effDay;
+    const items = [];
+    let sets = 0, cardio = 0;
+    dayPositions(day.key).forEach(function (pos) {
+      if (pos.type === 'cardio') {
+        cardio++;
+        const def = cardioSlotFor(pos.key) || {};
+        const cg = cardioGearById(def.gearId);
+        items.push({ name: (cg && cg.name) || 'Zone 2 有氧', right: (def.targetMin ? def.targetMin + ' 分钟' : '有氧'), kind: 'cardio' });
+        return;
+      }
+      const ex = findEx(pos.key);
+      if (!ex) return;
+      const e = effEx(ex, ds);
+      const n = nextWeekSets(ex, ds, info);
+      sets += n;
+      if (e.rotated) rotated++;
+      items.push({ name: e.name, right: n + ' 组', rotated: !!e.rotated, kind: 'strength' });
+    });
+    total += sets;
+    cardioCount += cardio;
+    return { d: d, ds: ds, pp: pp, day: day, rest: day.rest, items: items, sets: sets, cardio: cardio };
+  });
+  return { ws: ws, days: days, total: total, cardioCount: cardioCount, rotated: rotated, info: info };
+}
+function weekRangeText(s) {
+  const a = s.days[0].d, b = s.days[6].d;
+  return (a.getMonth() + 1) + '/' + a.getDate() + ' – ' + (b.getMonth() + 1) + '/' + b.getDate();
+}
+function nextWeekBarHTML() {
+  const s = nextWeekSummary();
+  const meta = [weekRangeText(s)];
+  if (s.info) meta.push('周期第 ' + s.info.week + ' 周' + (s.info.deload ? ' · 减量' : ''));
+  meta.push(s.total + ' 组');
+  return '<button type="button" class="nw-bar" data-act="nextweek">' +
+    '<span class="nw-chip">下周</span>' +
+    '<span class="nw-txt"><b>预览下周训练安排</b><i>' + esc(meta.join(' · ')) + '</i></span>' +
+    '<span class="nw-go">›</span></button>';
+}
+function nextWeekModalHTML() {
+  const s = nextWeekSummary();
+  const info = s.info;
+  const WD = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const stageLine = info
+    ? '周期第 ' + info.week + ' / ' + BLOCK_WEEKS + ' 周 · ' + esc(info.stage.label)
+    : '周期位置待定（还没有训练记录，按模板排）';
+  const addTxt = !info ? '按模板组数'
+    : info.deload ? '减量周：组数已按 ×0.7 折算'
+      : info.add ? ('每天前' + (info.add === 1 ? '一个' : '两个') + '复合动作各 +1 组')
+        : '按模板组数，不加组';
+
+  const rows = s.days.map(function (x) {
+    const wd = WD[x.d.getDay()];
+    const mm = x.d.getMonth() + 1, dd = x.d.getDate();
+    const dateTxt = mm + '/' + (dd < 10 ? '0' : '') + dd;
+    const title = x.rest ? '休息' : x.day.name;
+    const num = x.rest ? (x.cardio ? x.cardio + ' 段有氧' : '—') : x.sets + ' 组';
+    const flag = x.pp.skipped ? '<i class="nw-flag">已跳过</i>'
+      : (x.pp.isOverride ? '<i class="nw-flag">手动</i>' : '');
+    const body = x.items.length
+      ? x.items.map(function (it) {
+          return '<div class="nw-ex"><span class="nw-n">' + esc(it.name) +
+            (it.rotated ? '<i class="nw-rot">换</i>' : '') + '</span>' +
+            '<span class="nw-s">' + esc(it.right) + '</span></div>';
+        }).join('')
+      : '<div class="nw-ex"><span class="nw-n">完全休息</span></div>';
+    return '<div class="nw-day' + (x.rest ? ' nw-rest' : '') + '">' +
+      '<div class="nw-dh"><span class="nw-wd">' + wd + '<em>' + dateTxt + '</em></span>' +
+      '<span class="nw-tag">' + esc(title) + flag + '<b>' + esc(num) + '</b></span></div>' +
+      '<div class="nw-exs">' + body + '</div></div>';
+  }).join('');
+
+  return '<div class="modal-panel">' +
+    '<div class="modal-head"><b>下周训练安排</b><div class="modal-head-r">' +
+    '<button type="button" class="modal-x" data-act="close-modal" aria-label="关闭">✕</button></div></div>' +
+    '<div class="nw-sum"><b>' + esc(weekRangeText(s)) + ' · ' + esc(stageLine) + '</b>' +
+    '<p>' + esc(addTxt) + '。共 <b>' + s.total + '</b> 组力量容量' +
+    (s.cardioCount ? '、' + s.cardioCount + ' 段有氧' : '') + '。' +
+    (s.rotated ? '其中 <b>' + s.rotated + '</b> 个动作按周期换成了同类器械（标「换」）。' : '') +
+    '</p></div>' +
+    rows +
+    '<div class="nw-note">这是只读预览，不会改动计划。到那天打开「今日」看到的就是这份安排——' +
+    '除非这期间你手动跳过、改训练类型或调整计划，预览会跟着变。器械轮换按 4 周一个周期自动推进，' +
+    '主项（深蹲 / 卧推 / 划船 / 倒蹬 / 塔式推胸）固定不换，方便追踪力量进步。</div>' +
+    '</div>';
+}
+function openNextWeekModal() {
+  const modal = document.getElementById('modal');
+  modal.innerHTML = '<div class="modal-mask" data-act="close-modal"></div>' + nextWeekModalHTML();
+  modal.classList.remove('hidden');
 }
 
 function defaultRir(ex) {
@@ -3608,8 +3710,9 @@ function cardHTML(ex, i) {
     trendSVG(ex) +
     '<div class="hint ' + pg.level + '">' + esc(pg.text) + '</div>' +
     '<div class="sets">' + rows.join('') +
-    '<div class="setops"><button type="button" class="rest-btn" data-act="start-rest" data-ex="' + ex.key + '" title="开始组间休息计时">⏱ 组间休息 ' + restLabel(restSeconds(ex)) + '</button>' +
-    '<button type="button" class="rest-btn sec" data-act="superset-open" data-ex="' + ex.key + '" title="与当天另一动作绑成 A1/A2 交替做">⊕ 超级组</button>' +
+    '<div class="setops"><button type="button" class="rest-btn" data-act="start-rest" data-ex="' + ex.key + '" title="开始组间休息计时">⏱ 休息 ' + restShort(restSeconds(ex)) + '</button>' +
+    '<button type="button" class="rest-btn sec' + (supersetPartner(ex.key) ? ' paired' : '') + '" data-act="superset-open" data-ex="' + ex.key + '" title="' + (supersetPartner(ex.key) ? '已与「' + esc((findEx(supersetPartner(ex.key)) || { name: '' }).name) + '」绑成超级组 · 点开可更换搭档或解除' : '与当天另一动作绑成 A1/A2 交替做') + '">' +
+    (supersetPartner(ex.key) ? '↔ ' + supersetSelfLabel(ex.key) + ' 配对' : '⊕ 超级组') + '</button>' +
     '<button type="button" class="addset" data-act="addset" data-ex="' + ex.key + '">＋ 加一组</button></div></div></div>';
 }
 
@@ -3740,7 +3843,7 @@ function statsHTML() {
   const trendHTML = trend.map(t => '<div class="bar-row"><span class="bl">' + t.label + '</span><span class="btrack"><i style="width:' + Math.round(t.count / maxTrend * 100) + '%"></i></span><span class="bv">' + t.count + '</span></div>').join('');
   const kindHTML = kinds.map(k => '<div class="bar-row"><span class="bl">' + esc(k.name) + '</span><span class="btrack"><i class="k" style="width:' + Math.round(k.n / maxKind * 100) + '%"></i></span><span class="bv">' + k.n + '</span></div>').join('');
   return '<div class="section-title">训练统计</div>' +
-    '<div class="stat-card"><div class="stat-h">个人最佳（PR · 最大重量）</div>' + (prHTML || '<div class="empty">暂无记录</div>') + '</div>' +
+    '<div class="stat-card"><div class="stat-h">个人最佳（最佳组 · e1RM）</div>' + (prHTML || '<div class="empty">暂无记录</div>') + '</div>' +
     '<div class="stat-card"><div class="stat-h">每周训练量（近 8 周 · 总组数）</div>' + (trendHTML || '') + '</div>' +
     '<div class="stat-card"><div class="stat-h">肌群覆盖（近 60 天 · 组数）</div>' + (kindHTML || '<div class="empty">暂无记录</div>') + '</div>';
 }
@@ -3831,16 +3934,23 @@ function reportWeekStatsHTML(dates, recs, card, label) {
     EX.filter(e => e.day === p.effKey).forEach(e => { planSets += Number(effEx(e).sets) || 0; });
   });
   const pct = planSets ? Math.min(999, Math.round(recs.length / planSets * 100)) : 0;
-  /* 本周新纪录：该周某动作最大重量高于此前历史最大 */
+  /* 本周新纪录：区间内每个动作的最佳组，用与提示 / 总结同一套三轨判定比区间之前的历史 */
   const byEx = {};
   recs.forEach(r => { (byEx[r.exKey] = byEx[r.exKey] || []).push(r); });
   const prs = [];
   Object.keys(byEx).forEach(function (k) {
-    const w = byEx[k].reduce((m, r) => Math.max(m, Number(r.weight) || 0), 0);
-    const before = state.records.filter(r => r.exKey === k && r.date < s0 && segMatches(r, k)).reduce((m, r) => Math.max(m, Number(r.weight) || 0), 0);
-    if (w > 0 && w > before) prs.push({ name: byEx[k][0].exName || k, w: w, before: before });
+    const ex = findEx(k);
+    const gid = ex ? ((effEx(ex, s0) || {}).gearId || '') : '';
+    const list = byEx[k].filter(r => segMatches(r, k, gid));
+    if (!list.length) return;
+    let rep = list[0];
+    list.forEach(function (r) { if (prScore(r) > prScore(rep)) rep = r; });
+    const ev = prJudge(k, s0, rep.weight, rep.reps, gid);
+    if (!ev.kind) return;
+    const nm = rep.exName || k;
+    prs.push({ name: nm, w: Number(rep.weight) || 0, e: ev.e1rm || 0, text: prLine(nm, Number(rep.weight) || 0, Number(rep.reps) || 0, ev) });
   });
-  prs.sort((a, b) => b.w - a.w);
+  prs.sort((a, b) => (b.e - a.e) || (b.w - a.w));
   const kindMap = {};
   recs.forEach(r => { const ex = findEx(r.exKey); const k = ex ? ex.kind : '其他'; kindMap[k] = (kindMap[k] || 0) + 1; });
   const kinds = Object.keys(kindMap).sort((a, b) => kindMap[b] - kindMap[a]);
@@ -3850,7 +3960,7 @@ function reportWeekStatsHTML(dates, recs, card, label) {
     item('总容量', Math.round(volume) + ' kg') + item('最重一组', maxW ? maxW + ' kg' : '—') +
     item('平均 RIR', String(avgRir)) + item('有氧', card.length + ' 段 / ' + mins + ' 分') +
     item('计划组数', planSets + ' 组') + item('完成率', planSets ? pct + '%' : '—') + '</div>';
-  if (prs.length) html += '<div class="rnote ok">🏆 ' + esc(rangeLabel) + '新纪录：' + prs.map(p => esc(p.name) + ' ' + p.w + ' kg' + (p.before ? '（此前 ' + p.before + ' kg）' : '（首次建立）')).join('、') + '</div>';
+  if (prs.length) html += '<div class="rnote ok">🏆 ' + esc(rangeLabel) + '新纪录：' + prs.map(p => esc(p.text)).join('；') + '</div>';
   if (kinds.length) html += '<div class="rnote">肌群 / 类型分布：' + kinds.map(k => esc(k) + ' ' + kindMap[k] + ' 组').join(' · ') + '</div>';
   html += '<div class="rnote muted">统计区间 ' + esc(s0) + ' — ' + esc(s1) + ' · 计划名称按当前分化模板（' + modeName(state.settings.mode || 'ppl') + '）还原，记录以当时保存的数据为准。</div>';
   return html;
@@ -4242,7 +4352,7 @@ function rulesHTML() {
         ? '<span class="n">已跳过</span><span class="g">本应：' + esc(pp.effDay.name) + '（顺延到后面的日期）</span>'
         : '<span class="n">' + esc(pp.effDay.name) + (pp.isOverride ? ' <span class="ov-hand">手动</span>' : '') + '</span><span class="g">' + esc(pp.effDay.goal) + '</span>';
       return '<div class="ov' + (pp.skipped ? ' ov-skip' : (pp.isOverride ? ' ov-hand-box' : (pp.effDay.rest ? ' ov-rest' : ''))) + '"><span class="d">' + head + '</span>' + body + '</div>';
-    }).join('') + '</div>' +
+    }).join('') + '</div>' + nextWeekBarHTML() +
     '<div class="section-title">休息日有氧默认安排</div><div class="card">' + CARDIO_PLAN.map(p =>
       '<div class="ov"><span class="d">' + esc(p.label) + '</span><span class="n">' + esc(cardioGearById(p.gearId).name) +
       '</span><span class="g">' + p.targetMin + ' 分钟 · Zone 2 · ' + esc(cardioGearById(p.gearId).metric) + ' 可调 · ' + esc(p.note) + '</span></div>'
@@ -6814,7 +6924,10 @@ function exportGarminAll() {
 
 function renderTimer() {
   const el = document.getElementById('timer');
-  if (!ui.timerEnd) { el.classList.add('hidden'); return; }
+  /* 归零时只加 hidden 不清内容，会让「跳过 / 知道了」的按钮留在 DOM 里被后续 querySelector 抓到；
+     timer-done（红底闪烁）也必须在这里摘掉，否则休息结束后紧接着开始的下一轮倒计时
+     会整段红闪，看起来像「休息刚结束」而不是「还剩 2:59」。 */
+  if (!ui.timerEnd) { el.classList.add('hidden'); el.classList.remove('timer-done'); el.innerHTML = ''; return; }
   const left = Math.max(0, Math.ceil((ui.timerEnd - Date.now()) / 1000));
   if (left === 0) {
     clearInterval(ui.timerHandle); ui.timerEnd = 0; saveUI();
@@ -6825,6 +6938,7 @@ function renderTimer() {
     return;
   }
   el.classList.remove('hidden');
+  el.classList.remove('timer-done');
   el.innerHTML = '组间休息 <b>' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') + '</b>' +
     '<span class="timer-total">目标 ' + restLabel(ui.timerTotal) + '</span>' +
     '<button type="button" data-act="add-30">＋30s</button>' +
@@ -6903,8 +7017,10 @@ function completeSet(exKey, idx) {
   const dr = state.drafts[dk] || {};
   let rir = (dr.rir !== undefined && dr.rir !== null && dr.rir !== '') ? dr.rir : defaultRir(ex);
   rir = (rir === 'F' || rir >= 5) ? 5 : (parseInt(rir, 10) || 0);
-  const prevMax = state.records.filter(x => x.exKey === exKey && x.date < ui.today && segMatches(x, exKey)).reduce((m, x) => Math.max(m, Number(x.weight) || 0), 0);
-  const prevMaxReps = state.records.filter(x => x.exKey === exKey && x.date < ui.today && segMatches(x, exKey)).reduce((m, x) => Math.max(m, Number(x.reps) || 0), 0);
+  /* PR 判定统一走 prJudge（e1RM / 最重 / 同重量次数三轨，且只看同一器械的历史）。
+     v54 之前直接比「历史最大重量」和「历史最多次数」，11/23 坐姿推胸 50 kg×12 会顶着
+     「此前最多 10 次」（那天是 60×10）报次数新纪录，实际 e1RM 退步了。 */
+  const prEv = prJudge(exKey, ui.today, w, r, ex.gearId);
   state.records = state.records.filter(x => !(x.date === ui.today && x.exKey === exKey && x.setIndex === idx));
   state.records.push({
     date: ui.today, day: ui.day, exKey: exKey, exName: ex.name, setIndex: idx,
@@ -6931,10 +7047,8 @@ function completeSet(exKey, idx) {
       ui.ssRelayDismiss = '';   // 新接力：清掉上一轮的「知道了」屏蔽
     }
   }
-  if (prevMax > 0 && w > prevMax) {
-    toast('🏆 重量新纪录！' + ex.name + ' ' + w + ' kg × ' + r + ' 次，此前最大 ' + prevMax + ' kg' + (pairRoundOpen ? '' : ' · ' + restMsg));
-  } else if (prevMaxReps > 0 && r > prevMaxReps) {
-    toast('🏆 次数新纪录！' + ex.name + ' ' + w + ' kg × ' + r + ' 次，此前最多 ' + prevMaxReps + ' 次' + (pairRoundOpen ? '' : ' · ' + restMsg));
+  if (prEv.kind) {
+    toast(prLine(ex.name, w, r, prEv) + (pairRoundOpen ? '' : ' · ' + restMsg));
   } else if (pairRoundOpen) {
     /* 详细指引交给常驻接力横幅，toast 只作轻量确认，避免两处重复遮挡 */
     toast('✓ 已记录 · 看下方接力提示');
@@ -6960,7 +7074,7 @@ function undoSet(exKey, idx) {
 function isReviewWriteAct(act) {
   /* block-* 是周期化的写操作（跳过 / 顺延 / 取消 / 提前减量），
      只读回看与「看别的训练日」时同样要拦住，否则预览状态下会改掉本周周期。 */
-  return /^(diet-|done|undo|use-suggest|step|set-rir|uselast|addset|start-rest|skip|unskip|settype|start-session|end-session|skip-timer|superset-open|pair-jump|pair-preset|warmup|cardio|plan-|block-|set-mode|edit-ex|open-swap|swap-random|plate|set-alert|set-rot|import|clear|reset-|note|body-|gear-|rec-|deload|del-today-|save-)/.test(act);
+  return /^(done|undo|use-suggest|step|set-rir|uselast|addset|start-rest|skip|unskip|settype|start-session|end-session|skip-timer|superset-open|pair-jump|pair-preset|warmup|cardio|plan-|block-|set-mode|edit-ex|open-swap|swap-random|plate|set-alert|set-rot|import|clear|reset-|note|body-|gear-|rec-|deload|del-today-|save-)/.test(act);
 }
 /* v46：非今天（但仍是本周）的日期允许改「训练类型 / 跳过」。
    这三项按真实日期写 typeOverride / skips，只改计划，不会像 completeSet 那样
@@ -7023,47 +7137,21 @@ document.addEventListener('click', function (e) {
     return;
   }
   /* v18：更多面板 / 晨间恢复与热身区折叠 */
-  /* ---------- 饮食模块动作 ---------- */
-  if (act === 'diet-goal') { openDietGoalForm(); return; }
-  if (act === 'diet-goal-save') { saveDietGoal(); return; }
-  if (act === 'diet-picker') { openDietPicker(el.dataset.meal); return; }
-  if (act === 'diet-cat') { ui.diet = ui.diet || {}; ui.diet.cat = el.dataset.cat || ''; ui.diet.pickFid = ''; renderDietList(); return; }
-  if (act === 'diet-pick') {
-    ui.diet = ui.diet || {}; ui.diet.pickFid = el.dataset.fid;
-    ui.diet.grams = 0; renderDietPicker(); return;
-  }
-  if (act === 'diet-back-pick') { ui.diet = ui.diet || {}; ui.diet.pickFid = ''; renderDietPicker(); return; }
-  if (act === 'diet-grams') {
-    ui.diet = ui.diet || {}; ui.diet.grams = Number(el.dataset.g) || 0;
-    const gi = document.querySelector('#modal [data-f="dietGram"]'); if (gi) gi.value = String(ui.diet.grams);
-    renderDietPortion(); return;
-  }
-  if (act === 'diet-confirm') {
-    const gi = document.querySelector('#modal [data-f="dietGram"]');
-    const grams = Number(gi && gi.value) || Number((ui.diet || {}).grams) || 0;
-    if (!(grams > 0)) { toast('请填克数'); return; }
-    if (grams > 5000) { toast('单次最多 5000g，更大份量请分次记'); return; }
-    const fid = ui.diet.pickFid, meal = ui.diet.pickMeal;
-    if (dietAddEntry(fid, grams, meal, ui.today)) {
-      ui.diet.pickFid = ''; closeModal(); render(); toast('已记入今日饮食');
-    }
-    return;
-  }
-  if (act === 'diet-del') { dietDelEntry(el.dataset.id, ui.today); render(); return; }
-  if (act === 'diet-fav-form') { openDietFavForm(el.dataset.meal); return; }
-  if (act === 'diet-fav-save') { saveDietFav(el.dataset.meal); return; }
-  if (act === 'diet-fav-use') { useDietFav(el.dataset.id); return; }
-  if (act === 'diet-fav-del') { delDietFav(el.dataset.id); return; }
 
   if (act === 'open-more') { openMore(); return; }
   if (act === 'close-more') { closeMore(); return; }
   if (act === 'app-refresh') { closeMore(); appRefresh(); return; }
   if (act === 'toggle-rec') { ui.recOpen = !ui.recOpen; saveUI(); render(); return; }
+  if (act === 'garmin-config') { openGarminConfig(); return; }
+  if (act === 'garmin-sync') { garminRunSync(true); return; }
+  if (act === 'garmin-save') { garminSaveFromModal(); return; }
+  if (act === 'garmin-forget') { garminForget(); return; }
   if (act === 'toggle-warmup') { ui.warmupOpen = !ui.warmupOpen; saveUI(); render(); return; }
   /* 佳明导出已下线：旧缓存里若残留按钮，也不再触发任何导出动作 */
   if (!FEATURE_GARMIN_EXPORT && /^garmin-(one|all|copy-notes)$/.test(act)) return;
   if (act === 'confirm-yes') { const fn = ui.confirmYes; closeConfirm(); if (fn) fn(); return; }
   if (act === 'confirm-no') { const fn = ui.confirmNo; closeConfirm(); if (fn) fn(); return; }
+  if (act === 'nextweek') { openNextWeekModal(); return; }
   if (act === 'day') {
     if (el.dataset.day) ui.day = el.dataset.day;
     ui.tab = 'today';
@@ -7374,25 +7462,6 @@ document.addEventListener('input', function (e) {
   /* v24：非今天的训练日是只读预览，输入 / 草稿 / 有氧字段一律不落盘 */
   if (isOffDayView()) return;
   /* 教练问题输入即落盘：iOS 常直接杀进程、不派发卸载事件，别让打了一半的问题丢掉 */
-  if (el.id === 'dietSearch') {
-    ui.diet = ui.diet || {}; ui.diet.query = String(el.value || '');
-    renderDietList();
-    return;
-  }
-  if (el.dataset && el.dataset.f === 'dietGram') {
-    ui.diet = ui.diet || {}; ui.diet.grams = Number(el.value) || 0;
-    const box = document.querySelector('#modal .diet-total-box');
-    if (box) {
-      const f = foodById(ui.diet.pickFid);
-      if (f) {
-        const ratio = (Number(el.value) || 0) / 100;
-        const kc = Math.round(f.kcal * ratio);
-        const txt = f.acc === 'e' ? '约 ' + Math.max(0, kc - Math.round(f.err * ratio)) + '–' + (kc + Math.round(f.err * ratio)) : String(kc);
-        box.innerHTML = '<b>' + txt + ' kcal</b><span>蛋白 ' + fmtKg(f.p * ratio) + 'g · 碳水 ' + fmtKg(f.c * ratio) + 'g · 脂肪 ' + fmtKg(f.f * ratio) + 'g</span>';
-      }
-    }
-    return;
-  }
   if (el.id === 'coachQ') {
     ui.coach.q = String(el.value || '').slice(0, 300);
     saveUI();
@@ -7615,6 +7684,8 @@ if (uiRestoreMsg) toast('↩ ' + uiRestoreMsg);
 if (!storageOk) toast('本机存储不可用，请用导出功能备份');
 /* 云同步初始化：仅开启过同步时才会联网；SDK 未加载时静默保持纯本地 */
 try { initCloud(); } catch (e) {}
+/* v57：配过佳明 Key 时，启动后自动拉一次当天晨间恢复（失败静默，手动按钮可重试） */
+try { setTimeout(garminAutoSync, 2000); } catch (e) {}
 /* v34：就绪标记——只有本脚本完整执行到底才会置位。会话失效导致 app.js 被 403
    拦成空响应 / 解析报错时，此标记不会置位，由 index.html 的看门狗给出明确提示。 */
 try { window.__TRAINLOG_READY__ = true; } catch (e) {}

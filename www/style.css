@@ -32,6 +32,32 @@ input{font-family:inherit}
 .daytabs::-webkit-scrollbar{display:none}
 .daytabs-legend{display:flex;flex-wrap:wrap;gap:4px 12px;padding:0 4px 6px;font-size:10px;color:var(--muted);line-height:1.4}
 .daytabs-legend i{font-style:normal;color:var(--amber);font-weight:700}
+
+/* ===== 下周安排预览：一行入口 + 只读弹层 ===== */
+.nw-bar{display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:#fff;border:1px solid var(--line);border-radius:12px;padding:9px 12px;margin:0 2px 12px;width:calc(100% - 4px)}
+.nw-bar:active{background:var(--primary-soft)}
+.nw-chip{flex:none;font-size:11px;font-weight:700;color:var(--primary);background:var(--primary-soft);border-radius:6px;padding:3px 7px;line-height:1.5}
+.nw-txt{flex:1;min-width:0}
+.nw-txt b{display:block;font-size:13px;font-weight:600}
+.nw-txt i{display:block;font-style:normal;font-size:11px;color:var(--muted);margin-top:1px;line-height:1.5}
+.nw-go{flex:none;color:var(--muted);font-size:18px;line-height:1}
+.nw-sum{background:#F7F9FC;border-radius:10px;padding:10px 12px;margin:10px 0 12px}
+.nw-sum>b{font-size:13px}
+.nw-sum p{margin:4px 0 0;font-size:11.5px;line-height:1.65;color:var(--muted)}
+.nw-sum p b{color:var(--text)}
+.nw-day{background:#fff;border:1px solid var(--line);border-radius:12px;padding:9px 12px 10px;margin-bottom:8px}
+.nw-day.nw-rest{background:#FAFBFD}
+.nw-dh{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:6px;border-bottom:1px dashed var(--line)}
+.nw-wd{font-size:13px;font-weight:700;white-space:nowrap}
+.nw-wd em{font-style:normal;font-size:11px;font-weight:400;color:var(--muted);margin-left:6px}
+.nw-tag{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--muted);min-width:0}
+.nw-tag b{font-size:12px;color:var(--text);font-weight:700;white-space:nowrap}
+.nw-flag{font-style:normal;font-size:10px;color:var(--amber);background:var(--amber-soft);border-radius:5px;padding:1px 5px;white-space:nowrap}
+.nw-ex{display:flex;align-items:baseline;gap:8px;padding:5px 0 0}
+.nw-n{flex:1;min-width:0;font-size:12.5px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nw-rot{font-style:normal;font-size:9.5px;font-weight:700;color:var(--primary);border:1px solid #C7D8FB;border-radius:4px;padding:0 4px;margin-left:5px;vertical-align:1px}
+.nw-s{flex:none;font-size:12px;color:var(--muted);white-space:nowrap}
+.nw-note{font-size:11px;line-height:1.7;color:var(--muted);background:#F7F9FC;border-radius:9px;padding:9px 11px;margin:12px 0 4px}
 .dayfix{margin:0 2px 12px;background:#FFF4E5;border:1px solid #F0C98A;border-radius:12px;padding:9px 11px}
 .dayfix .df-row{display:flex;align-items:center;gap:8px;font-size:12px;line-height:1.55;color:#7C2D12}
 .dayfix .df-row + .df-row{margin-top:6px;padding-top:6px;border-top:1px solid #F0D9B8}
@@ -108,8 +134,11 @@ input{font-family:inherit}
 .setdone .val{font-size:13px;color:var(--green);font-weight:600}
 .undo{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:8px;padding:6px 8px;min-height:34px}
 .setops{display:flex;gap:8px;margin-top:8px}
-.rest-btn{flex:1;height:38px;border:1px solid var(--line);border-radius:10px;background:#F4F7FB;color:var(--primary);font-size:13px;font-weight:600}
+.rest-btn{flex:1;height:38px;border:1px solid var(--line);border-radius:10px;background:#F4F7FB;color:var(--primary);font-size:13px;font-weight:600;padding:0 4px;white-space:nowrap;overflow:hidden}
 .rest-btn:active{background:var(--primary);color:#fff}
+/* 已配对状态：按钮本身变成绿色，一眼看出「这个动作现在不是单练」 */
+.rest-btn.paired{background:var(--green-soft);border-color:#BEDFCB;color:#0F6B33;font-size:12px;letter-spacing:-.2px}
+.rest-btn.paired:active{background:#0F6B33;border-color:#0F6B33;color:#fff}
 .addset{width:auto;flex:1;margin-top:0;height:38px;border:1px dashed var(--line);border-radius:10px;color:var(--muted);font-size:12px}
 
 .section-title{font-size:12px;color:var(--muted);margin:16px 2px 8px;letter-spacing:.5px}
@@ -254,9 +283,24 @@ input{font-family:inherit}
 .gi-ops button{font-size:11px;color:var(--primary);border:1px solid var(--line);border-radius:7px;padding:4px 10px;min-height:30px}
 .gi-ops button:last-child{color:var(--red);border-color:#F0C9C4}
 .swap-empty{text-align:center;color:var(--muted);font-size:12px;line-height:1.8;padding:28px 12px}
+/* v51 超级组「当前配对」状态卡：把「已经配了谁」和「怎么解除」摆在弹层最上面，
+   不再依赖底部那行小字。右侧按钮自带红边 + ✕，是整块区域里唯一的红色元素。 */
+.pair-state{display:flex;align-items:stretch;gap:10px;margin:12px 0 2px;padding:10px 10px 10px 12px;background:var(--green-soft);border:1px solid #CBE6D6;border-radius:12px}
+.ps-main{flex:1;min-width:0}
+.ps-tag{display:inline-block;font-size:10px;font-weight:700;color:#0F6B33;background:#fff;border:1px solid #CBE6D6;border-radius:5px;padding:0 6px;margin-bottom:5px;letter-spacing:.3px}
+.ps-flow{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:13px;line-height:1.5}
+.ps-flow b{font-weight:700;color:var(--text)}
+.ps-flow i{font-style:normal;font-size:9px;font-weight:700;color:#0F6B33;background:#fff;border-radius:4px;padding:0 4px;line-height:1.6}
+.ps-arrow{color:#4E8A66;font-size:12px}
+.ps-hint{font-size:11px;color:#3C7D57;line-height:1.5;margin-top:4px}
+.ps-off{flex:none;min-width:72px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;padding:0 10px;background:#fff;border:1.5px solid #E0A296;border-radius:10px;color:var(--red);font-size:12px;font-weight:700;white-space:nowrap}
+.ps-off .ps-x{font-size:13px;line-height:1}
+.ps-off:active{background:var(--red);border-color:var(--red);color:#fff}
+.swap-item.current .si-name i.cur{color:var(--red);background:#FDECEA}
 .swap-foot{padding:6px 0 4px;border-top:1px solid var(--line)}
 .swap-foot .btn{margin:10px 0 0}
-.swap-foot .reset-ex{display:block;width:100%;text-align:center;padding:12px 0 2px;font-size:12px}
+.swap-foot .ss-clear{margin-top:12px;height:44px}
+.ss-clear-hint{font-size:11px;color:var(--muted);text-align:center;line-height:1.55;margin-top:7px}
 select.exf{appearance:auto;padding:8px 10px}
 
 /* 休息日有氧 · Zone 2 */
@@ -567,8 +611,8 @@ select.exf{appearance:auto;padding:8px 10px}
 .rec-badge.fair{background:#FDF6E3;color:#B9772A}
 .rec-badge.bad{background:#FBEAE6;color:var(--red)}
 .rec-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin-top:8px}
-.rec-f{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted)}
-.rec-f input,.rec-f select{height:38px;border:1px solid var(--line);border-radius:9px;background:#fff;text-align:center;font-size:15px;color:var(--text);outline:none}
+.rec-f{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:11px;color:var(--muted)}
+.rec-f input,.rec-f select{width:100%;min-width:0;box-sizing:border-box;height:38px;border:1px solid var(--line);border-radius:9px;background:#fff;text-align:center;font-size:15px;color:var(--text);outline:none}
 .rec-f input:focus,.rec-f select:focus{border-color:var(--primary)}
 .rec-tip{font-size:11px;color:#8A94A6;margin-top:8px;line-height:1.5}
 .rec-suggest{font-size:13px;color:#9A3412;background:#FEEFE6;border:1px solid #F6C9AE;border-radius:10px;padding:9px 12px;margin:10px 0;line-height:1.5}
@@ -821,42 +865,6 @@ select.exf{appearance:auto;padding:8px 10px}
 
 
 
-/* ========== 饮食模块（第一批） ========== */
-.diet-goal-t{font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
-.diet-tag{font-size:10px;font-weight:600;padding:2px 7px;border-radius:99px}
-.diet-tag.train{background:var(--primary-soft);color:var(--primary)}
-.diet-tag.rest{background:var(--green-soft);color:var(--green)}
-.diet-targets{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:2px 0 10px}
-.diet-targets>div{background:var(--bg);border-radius:10px;padding:8px 4px;text-align:center}
-.diet-targets b{display:block;font-size:17px;color:var(--primary);line-height:1.2}
-.diet-targets span{display:block;font-size:10px;color:var(--muted);margin-top:2px}
-.diet-kcal{color:var(--primary);font-size:16px}
-.diet-summary .bar{margin:2px 0 6px}
-.diet-pct{font-size:11px;color:var(--muted);text-align:right}
-.diet-macros{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:var(--muted);margin-top:8px;padding-top:8px;border-top:1px dashed var(--line)}
-.diet-meal-kcal{font-size:11px;color:var(--muted);font-weight:400}
-.diet-meal-actions{margin-left:auto;display:flex;gap:6px}
-.diet-meal .hrow{align-items:center}
-.diet-meal .hrow small{color:var(--muted);font-size:10px}
-.diet-empty-meal{font-size:12px;color:#A6AFBC;padding:6px 0}
-.diet-rate{font-size:12px;color:var(--muted);padding:6px 2px}
-.diet-rate .ok{color:var(--green);font-weight:600}
-.diet-rate .warn{color:var(--amber);font-weight:600}
-.diet-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
-.diet-chip{font-size:12px;padding:6px 10px;border-radius:99px;border:1px solid var(--line);background:#fff;color:var(--text)}
-.diet-chip.on{background:var(--primary);border-color:var(--primary);color:#fff}
-.diet-fav{display:inline-flex;align-items:center;gap:2px}
-.diet-fav-x{font-size:11px;color:var(--muted);padding:2px 4px}
-.diet-foodlist{max-height:46vh;overflow-y:auto;border:1px solid var(--line);border-radius:10px;margin-top:8px}
-.diet-food{display:flex;width:100%;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-bottom:1px dashed var(--line);text-align:left}
-.diet-food:active{background:var(--primary-soft)}
-.diet-food:last-child{border-bottom:none}
-.df-n{font-size:13px}
-.df-est{font-style:normal;font-size:9px;color:var(--amber);border:1px solid var(--amber);border-radius:4px;padding:0 3px;margin-left:5px}
-.df-k{font-size:11px;color:var(--muted);white-space:nowrap}
-.diet-total-box{background:var(--primary-soft);border-radius:10px;padding:12px;margin-top:12px;text-align:center}
-.diet-total-box b{display:block;font-size:20px;color:var(--primary)}
-.diet-total-box span{font-size:11px;color:var(--muted)}
 
 /* ========== 计划页 · 小肌群覆盖汇总 ========== */
 .minor-muscle{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
@@ -874,5 +882,10 @@ select.exf{appearance:auto;padding:8px 10px}
    注意：placeholder 用小号仅作提示，不触发缩放，可保留。 */
 input:not([type=checkbox]):not([type=radio]),
 textarea,select{font-size:16px!important}
-/* 饮食搜索框不在 .fld 容器内，单独确保命中 16px 与既有输入框观感一致 */
-#dietSearch{font-size:16px!important}
+
+/* v57 佳明同步条（恢复打卡卡片内） */
+.garmin-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px}
+.garmin-row .btn{display:inline-flex;align-items:center;justify-content:center;width:auto;height:36px;line-height:1;padding:0 12px;margin:0;font-size:13px;border-radius:10px;white-space:nowrap;flex:1 1 auto}
+.garmin-row .btn.sec{flex:0 0 auto;min-width:76px}
+.garmin-row .btn[disabled]{opacity:.55}
+.garmin-msg{flex:1 1 100%;font-size:11px;line-height:1.5;color:#8A94A6}

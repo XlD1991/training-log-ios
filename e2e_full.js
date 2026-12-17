@@ -59,7 +59,7 @@
   sec('1 冷启动', function () {
     fresh();
     eq(window.__TRAINLOG_READY__, true, '应用完整执行到底（就绪标记）');
-    eq(qa('#tabbar button').length, 5, '底部导航 5 个入口（含饮食）');
+    eq(qa('#tabbar button').length, 4, '底部导航 4 个入口（今日 / 历史 / 计划 / 更多）');
     eq(qa('#app .card[data-ex]').length, 5, '周五 5 个动作卡片');
     ok(has('上肢'), '副标题显示当天训练主题');
     ok(has('0 / 15 组'), '进度显示 0 / 15 组');

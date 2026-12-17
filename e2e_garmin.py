@@ -1,7 +1,12 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""饮食模块无头测试：复制 www 到临时目录，注入 e2e_diet.js，用 Edge dump-dom 取结果。
-   不改动 ios/www，也不会把脚本打进 IPA。"""
+"""佳明个人 API 同步 E2E 运行器（真实浏览器 · 包内真实资源 · fetch 桩模拟佳明服务端）。
+
+做法：把 ios/www 整份复制到临时目录，在 index.html 末尾注入 e2e_garmin.js，
+用无头 Edge 加载 file:// 页面，从 document.title 里读回断言结果。
+不会改动 ios/www 里任何文件，也不会把测试脚本打进 IPA。
+
+用法：python ios/e2e_garmin.py [--width=390]
+"""
 import json
 import os
 import re
@@ -12,7 +17,8 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 WWW = os.path.join(ROOT, "www")
-TEST_JS = os.path.join(ROOT, "e2e_diet.js")
+TEST_JS = os.path.join(ROOT, "e2e_garmin.js")
+
 EDGE_CANDIDATES = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
@@ -32,11 +38,11 @@ def main():
     width = 390
     height = 844
     for a in sys.argv[1:]:
-        m = re.match(r'^--width=(\d+)$', a)
+        m = re.match(r"^--width=(\d+)$", a)
         if m:
             width = int(m.group(1))
             height = int(round(width * 2.16))
-    tmp = tempfile.mkdtemp(prefix="tl_diet_")
+    tmp = tempfile.mkdtemp(prefix="tl_e2e_garmin_")
     try:
         work = os.path.join(tmp, "www")
         shutil.copytree(WWW, work)
@@ -52,11 +58,14 @@ def main():
         url = "file:///" + os.path.join(work, "index.html").replace("\\", "/")
         cmd = [
             edge, "--headless=new", "--disable-gpu", "--no-sandbox",
-            "--allow-file-access-from-files", "--window-size=%d,%d" % (width, height),
-            "--force-device-scale-factor=1", "--virtual-time-budget=12000",
-            "--user-data-dir=" + profile, "--dump-dom", url,
+            "--allow-file-access-from-files",
+            "--window-size=%d,%d" % (width, height),
+            "--force-device-scale-factor=1",
+            "--virtual-time-budget=60000",
+            "--user-data-dir=" + profile,
+            "--dump-dom", url,
         ]
-        out = subprocess.run(cmd, capture_output=True, timeout=180)
+        out = subprocess.run(cmd, capture_output=True, timeout=240)
         dom = out.stdout.decode("utf-8", "replace")
         m = re.search(r"RESULT:(\{.*?\})</title>", dom, re.S)
         if not m:
@@ -65,13 +74,15 @@ def main():
             print("DOM 字节:", len(dom))
             return 2
         data = json.loads(m.group(1))
-        print("饮食模块 E2E（%dpt）：%d 通过，%d 失败" % (width, data["pass"], data["fail"]))
-        for e in data.get("errors", []):
-            print("  x " + e)
+        print("佳明同步 E2E：%d 通过，%d 失败" % (data["pass"], data["fail"]))
+        for f in data.get("fails", []):
+            print("  ✗ " + f)
+        for e in data.get("errs", []):
+            print("  ! " + e)
         return 0 if data["fail"] == 0 else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
