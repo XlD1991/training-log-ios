@@ -294,7 +294,8 @@ const EX_FIVE = [
 let DAYS = DAYS_PPL;
 let EX = EX_PPL;
 /* 切换分化模式：即时替换周计划与动作；历史记录按日期保存，不受影响。
-   旧模式残留的「手动类型」(typeOverride) 若指向当前模式不存在的训练日则清掉，避免错乱。 */
+   v65：手动改过的训练类型按真实日期保存，切模式不再删除；当前模式里不存在的
+   训练日类型在读取时忽略（overrideValid），切回原模式会自动恢复。 */
 function applyMode(mode) {
   if (mode === 'five') { DAYS = DAYS_FIVE; EX = EX_FIVE; }
   else { DAYS = DAYS_PPL; EX = EX_PPL; }
@@ -304,13 +305,12 @@ function applyMode(mode) {
     DAYS = state.plans[mode].days;
     EX = state.plans[mode].ex;
   }
-  if (state && state.typeOverride) {
-    const valid = DAYS.filter(d => !d.rest).map(d => d.key);
-    Object.keys(state.typeOverride).forEach(function (ds) {
-      const v = state.typeOverride[ds];
-      if (v !== 'rest' && valid.indexOf(v) < 0) delete state.typeOverride[ds];
-    });
-  }
+}
+/* v65：当前模式下这个手动类型是否有效（rest 永远有效） */
+function overrideValid(type) {
+  if (!type) return false;
+  if (type === 'rest') return true;
+  return DAYS.some(function (d) { return d.key === type; });
 }
 /* 深拷贝（首次自定义时从模板复制一份，避免改到内置模板） */
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
@@ -598,7 +598,8 @@ function planForWeekday(weekdayKey) {
   weekdayKey = weekdayKeyOf(weekdayKey);
   const w = WEEK_ORDER.indexOf(weekdayKey);
   const ds = w >= 0 ? todayStr(weekDates()[w]) : null;
-  const override = ds ? (state.typeOverride && state.typeOverride[ds]) : null;
+  let override = ds ? (state.typeOverride && state.typeOverride[ds]) : null;
+  if (override && !overrideValid(override)) override = null;
   const skipped = override ? false : isSkippedWeekday(weekdayKey);
   let effDay;
   if (override) {
@@ -617,7 +618,8 @@ function planForDate(dateStr) {
   const weekdayKey = WEEKDAY_KEYS[d.getDay()];
   const w = WEEK_ORDER.indexOf(weekdayKey);
   const dates = weekDatesFor(dateStr);
-  const override = state.typeOverride && state.typeOverride[dateStr];
+  let override = state.typeOverride && state.typeOverride[dateStr];
+  if (override && !overrideValid(override)) override = null;
   const skipped = override ? false : !!(state.skips && state.skips[dateStr]);
   let effDay;
   if (override) {
@@ -709,7 +711,7 @@ function trainedDayMismatches() {
   WEEK_ORDER.forEach(function (k, w) {
     const pp = planForWeekday(k);
     const ds = todayStr(dates[w]);
-    if (state.typeOverride && state.typeOverride[ds]) return;   // 用户手动设过，尊重
+    if (state.typeOverride && state.typeOverride[ds] && overrideValid(state.typeOverride[ds])) return;   // 用户手动设过，尊重
     const recs = (state.records || []).filter(function (r) { return r.date === ds; });
     if (!recs.length) return;
     const votes = {};
@@ -1475,12 +1477,56 @@ function segMatches(r, exKey, gearId) {
   let gid = gearId;
   if (gid === undefined) {
     const ex = effEx(findEx(exKey));
-    gid = ex && ex.gearId;
+    gid = gearIdOf(ex);
   }
   if (!gid) return true;                       // 未换器械：历史全算
   if (r.gearId) return r.gearId === gid;       // 新记录：显式器械标识
   const g = allGear().find(x => x.name === (r.exName || '')); // 老记录：按名称回填
-  return !!g && g.id === gid;
+  if (g) return g.id === gid;
+  return r.exKey === exKey;
+}
+/* v63/v64: a gear can appear in several slots (e.g. the reverse-fly machine is a
+   template exercise on Fri and can also be swapped into Tue). When the current
+   exercise carries a gearId (swapped / rotated / type-changed to strength), or its
+   template name resolves to a gear-library entry, history is read by gear identity
+   across slots. Records stay stored under their write-time exKey. */
+/* v64: a template slot has no gearId field, but its name is a gear-library name
+   (e.g. fri-4 / shoulder-4 reverse-fly = g14). Resolve that identity so returning
+   to the original slot still shares history with other slots using the same gear. */
+function gearIdOf(ex) {
+  if (!ex) return '';
+  if (ex.gearId) return ex.gearId;
+  const nm = ex.name || '';
+  const g = allGear().find(x => x.name === nm);
+  return g ? g.id : '';
+}
+function slotGearId(exKey, dateStr) {
+  const ex = findEx(exKey);
+  return ex ? gearIdOf(effEx(ex, dateStr || ui.today)) : '';
+}
+function gearRecMatch(r, gearId, exKey) {
+  if (!gearId) return false;
+  if (r.gearId) return r.gearId === gearId;
+  const g = allGear().find(x => x.name === (r.exName || ''));
+  if (g) return g.id === gearId;
+  return !!exKey && r.exKey === exKey;
+}
+function histRecsFor(exKey, gearId) {
+  if (gearId) return state.records.filter(r => gearRecMatch(r, gearId, exKey));
+  return state.records.filter(r => r.exKey === exKey);
+}
+function weekdayCnOf(dateStr) {
+  const d = new Date(dateStr + 'T00:00:00').getDay();
+  return '\u5468' + '\u65e5\u4e00\u4e8c\u4e09\u56db\u4e94\u516d'.charAt(d);
+}
+/* v65：换动作 / 换器械时清掉这个位置尚未完成的输入草稿，
+   老器械的重量 / 次数 / RIR 不能套到新器械上。 */
+function clearSlotDrafts(exKey) {
+  if (!state || !state.drafts) return;
+  const pre = exKey + '|';
+  Object.keys(state.drafts).forEach(function (k) {
+    if (k.indexOf(pre) === 0) delete state.drafts[k];
+  });
 }
 function segRecs(exKey, arr) {
   return (arr || state.records).filter(r => r.exKey === exKey && segMatches(r, exKey));
@@ -1491,15 +1537,20 @@ function recsFor(exKey, date, gearId) {
   return state.records.filter(r => r.exKey === exKey && r.date === date && segMatches(r, exKey, gearId)).sort((a, b) => a.setIndex - b.setIndex);
 }
 function recFor(exKey, idx, date) {
-  return state.records.find(r => r.exKey === exKey && r.setIndex === idx && r.date === date) || null;
+  /* v65：同一天中途换器械后，旧器械已完成的组不能再当成新器械的完成态 */
+  const gid = slotGearId(exKey, date);
+  return state.records.find(r => r.exKey === exKey && r.setIndex === idx && r.date === date && segMatches(r, exKey, gid)) || null;
 }
 function lastSessionFor(exKey, beforeDate, gearId) {
-  const dates = [...new Set(state.records.filter(r => r.exKey === exKey && r.date < beforeDate && segMatches(r, exKey, gearId)).map(r => r.date))].sort().reverse();
+  const recs = histRecsFor(exKey, gearId).filter(r => r.date < beforeDate);
+  const dates = [...new Set(recs.map(r => r.date))].sort().reverse();
   if (!dates.length) return null;
-  return { date: dates[0], sets: recsFor(exKey, dates[0], gearId) };
+  const d0 = dates[0];
+  const sets = recs.filter(r => r.date === d0).sort((a, b) => (Number(a.setIndex) || 0) - (Number(b.setIndex) || 0));
+  return { date: d0, sets: sets, cross: !!gearId && sets.some(r => r.exKey !== exKey) };
 }
-function lastSessionRir(exKey, beforeDate) {
-  const last = lastSessionFor(exKey, beforeDate);
+function lastSessionRir(exKey, beforeDate, gearId) {
+  const last = lastSessionFor(exKey, beforeDate, gearId);
   if (!last) return null;
   const vals = last.sets.map(s => (s.rir === undefined || s.rir === null) ? null : (s.rir >= 5 ? 0 : s.rir)).filter(v => v !== null);
   if (!vals.length) return null;
@@ -1567,7 +1618,7 @@ function plateResultHTML() {
 }
 function plateModalHTML() {
   const ex = findEx(ui.plateEx) || { name: '' };
-  const lastW = (function () { const ls = lastSessionFor(ui.plateEx, ui.today); if (ls && ls.sets.length) return ls.sets[ls.sets.length - 1].weight; return ''; })();
+  const lastW = (function () { const ls = lastSessionFor(ui.plateEx, ui.today, slotGearId(ui.plateEx, ui.today)); if (ls && ls.sets.length) return ls.sets[ls.sets.length - 1].weight; return ''; })();
   const target = ui.plateTarget !== undefined && ui.plateTarget !== '' ? ui.plateTarget : (lastW || '');
   const plateChecks = PLATE_ALL.map(p =>
     '<label class="plate-chk"><input type="checkbox" data-plate-denom="' + p + '"' + (state.plate.plates.indexOf(p) >= 0 ? ' checked' : '') + '> ' + p + '</label>'
@@ -1802,7 +1853,7 @@ function blockMainLift(dateStr) {
    注意要拿「最后一次 PR 那天」去算，不能用最后一次训练那天——否则一直没涨时
    差值恒为 0，会被误判成「刚创新高」。 */
 function weeksSincePR(exKey, dateStr) {
-  const sess = sessionsWithBestE1RM(exKey, shiftDay(dateStr, 1));
+  const sess = sessionsWithBestE1RM(exKey, shiftDay(dateStr, 1), slotGearId(exKey, dateStr));
   if (sess.length < 2) return null;
   let best = sess[0].e1rm, lastPR = 0;
   for (let i = 1; i < sess.length; i++) {
@@ -2804,47 +2855,101 @@ function hmDayText(ds, count, det) {
 function hmDayTip(ds) {
   return hmDayText(ds, trainingDatesSet()[ds] || 0, trainingDayDetail()[ds]);
 }
+/* v62 已训练天数：首次训练记录 -> 今天（含首尾自然日与休息日）。
+   set 为 trainingDatesSet()；无记录时返回全 0，卡片不渲染该条。 */
+function trainedSinceInfo(set) {
+  const keys = Object.keys(set || {}).sort();
+  if (!keys.length) return { first: '', elapsed: 0, trained: 0, rest: 0, longest: 0 };
+  const now = new Date();
+  const t0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const p = keys[0].split('-');
+  const f0 = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]));
+  const elapsed = Math.max(1, Math.round((t0 - f0) / 86400000) + 1);
+  /* 最长连续：相邻两个训练日相差 1 天才续上 */
+  let longest = 0, run = 0, prev = null;
+  keys.forEach(s => {
+    const q = s.split('-');
+    const d = new Date(Number(q[0]), Number(q[1]) - 1, Number(q[2]));
+    run = (prev && Math.round((d - prev) / 86400000) === 1) ? run + 1 : 1;
+    if (run > longest) longest = run;
+    prev = d;
+  });
+  return { first: keys[0], elapsed: elapsed, trained: keys.length, rest: Math.max(0, elapsed - keys.length), longest: longest };
+}
 function consistencyHTML() {
   const set = trainingDatesSet();
   const detail = trainingDayDetail();
   const streak = currentStreak();
   const total = Object.keys(set).length;
-  /* 10 个自然周（周一为每行首格），每列 7 天：顶部标月份、左侧标星期，
-     点格子看当天明细。未来的格子置灰，避免被误读成「漏练」。 */
+  const since = trainedSinceInfo(set);
+  /* 10 个自然周（每列 7 天：周一→周日），10 列等宽吃满卡片；未来的格子只留空心框 */
   const today = new Date();
+  const todayS = todayStr(today);
   const endMon = mondayOf(today);
   const startMon = new Date(endMon); startMon.setDate(startMon.getDate() - 63);
-  const todayS = todayStr(today);
-  const cells = [], months = [];
+  const monthStarts = [];
   let prevMonth = -1;
   for (let w = 0; w < 10; w++) {
-    const col = [];
-    const colStart = new Date(startMon); colStart.setDate(startMon.getDate() + w * 7);
-    const m = colStart.getMonth();
-    if (w === 0 || m !== prevMonth) months.push('<span style="left:' + (w * 15) + 'px">' + (m + 1) + '月</span>');
+    const cs = new Date(startMon); cs.setDate(startMon.getDate() + w * 7);
+    const m = cs.getMonth();
+    if (w === 0 || m !== prevMonth) monthStarts.push({ col: w, m: m });
     prevMonth = m;
-    for (let r = 0; r < 7; r++) {
-      const d = new Date(colStart); d.setDate(colStart.getDate() + r);
+  }
+  const monthHTML = monthStarts.map((x, i) => {
+    const end = i + 1 < monthStarts.length ? monthStarts[i + 1].col : 10;
+    return '<span style="grid-column:' + (x.col + 1) + ' / ' + (end + 1) + '">' + (x.m + 1) + '月</span>';
+  }).join('');
+  /* 行优先写入（周一→周日为 7 行，每周 1 列），CSS grid 默认按行自动排布 */
+  const cells = [];
+  for (let r = 0; r < 7; r++) {
+    for (let w = 0; w < 10; w++) {
+      const d = new Date(startMon); d.setDate(startMon.getDate() + w * 7 + r);
       const ds = todayStr(d);
       const future = ds > todayS;
       const c = future ? 0 : (set[ds] || 0);
       const lvl = c === 0 ? 0 : c <= 2 ? 1 : c <= 5 ? 2 : 3;
       const tip = future ? dateLabel(ds) + ' · 还没到这天' : hmDayText(ds, c, detail[ds]);
-      col.push('<i class="hm hm' + lvl + (future ? ' hm-future' : '') + '"' +
+      cells.push('<i class="ck-hm l' + lvl + (future ? ' future' : '') + (ds === todayS ? ' today' : '') + '"' +
         (future ? '' : ' data-act="hm-day" data-date="' + ds + '"') +
         ' title="' + esc(tip) + '"></i>');
     }
-    cells.push('<div class="hm-week">' + col.join('') + '</div>');
+  }
+  /* 本周 7 天小点（周一起；已练实心蓝、未来空心、今天带淡环） */
+  const mon = mondayOf(today);
+  let wk = 0, dots = '';
+  for (let k = 0; k < 7; k++) {
+    const d = new Date(mon); d.setDate(mon.getDate() + k);
+    const ds = todayStr(d);
+    let cls = '';
+    if (ds > todayS) cls = 'future';
+    else if (set[ds]) { cls = 'on'; wk++; }
+    if (ds === todayS) cls = cls ? cls + ' today' : 'today';
+    dots += '<i' + (cls ? ' class="' + cls + '"' : '') + '></i>';
   }
   const dow = ['一', '二', '三', '四', '五', '六', '日'].map(x => '<span>' + x + '</span>').join('');
+  const sinceRow = since.elapsed
+    ? '<div class="ck-since"><div class="ck-since-main">已训练 <b>' + since.elapsed + '</b> 天</div>' +
+      '<div class="ck-since-sub">自 <b>' + since.first + '</b> 首次记录<br>实际训练 <b>' + since.trained + '</b> 天 · 休息 <b>' + since.rest + '</b> 天</div></div>'
+    : '';
   return '<div class="section-title">坚持打卡</div>' +
-    '<div class="stat-card"><div class="streak-row"><div class="streak"><b>' + streak + '</b><span>连续训练（天）</span></div>' +
-    '<div class="streak"><b>' + total + '</b><span>累计训练日</span></div></div>' +
-    '<div class="hm-tip">近 10 个自然周 · 每格 1 天（左列为周一、顶格为周一）；点格子看当天明细</div>' +
-    '<div class="hm-cal"><div class="hm-days">' + dow + '</div><div class="hm-grid">' +
-    '<div class="hm-months">' + months.join('') + '</div><div class="heatmap">' + cells.join('') + '</div></div></div>' +
-    '<div class="hm-legend">记录少 <i class="hm hm0"></i><i class="hm hm1"></i><i class="hm hm2"></i><i class="hm hm3"></i> 记录多</div>' +
-    '<div class="hm-hint">颜色深浅 = 当天记录条数（力量组数 + 有氧次数），不表示重量或强度</div></div>';
+    '<div class="stat-card ck-card">' +
+      '<div class="ck-top">' +
+        '<div class="ck-main"><div class="ck-label">连续训练</div>' +
+          '<div class="ck-num"><b>' + streak + '</b><span>天</span></div>' +
+          '<div class="ck-sub"><span>本周</span><span class="wk-dots">' + dots + '</span><span class="num">' + wk + '/7</span></div></div>' +
+        '<div class="ck-div"></div>' +
+        '<div class="ck-side"><div class="ck-label">累计训练日</div>' +
+          '<div class="ck-num"><b>' + total + '</b><span>天</span></div>' +
+          '<div class="ck-sub">最长连续 <span class="num">' + since.longest + ' 天</span></div></div>' +
+      '</div>' +
+      sinceRow +
+      '<div class="ck-hr"></div>' +
+      '<div class="hm-head"><span class="hm-title">近 10 周</span>' +
+        '<span class="hm-legend"><em>少</em><i class="lg l0"></i><i class="lg l1"></i><i class="lg l2"></i><i class="lg l3"></i><em>多</em></span></div>' +
+      '<div class="ck-months"><span></span><div class="ck-month-labels">' + monthHTML + '</div></div>' +
+      '<div class="ck-hm-body"><div class="ck-days">' + dow + '</div><div class="ck-hm-grid">' + cells.join('') + '</div></div>' +
+      '<div class="hm-note">点格子看当天明细 · <b>色深=当天记录条数（力量组+有氧）</b><br>不代表重量或强度</div>' +
+    '</div>';
 }
 
 /* ================= ⑤ 身体数据追踪 ================= */
@@ -2937,9 +3042,9 @@ function requestSwapRandom(exKey) {
 }
 function guessFor(ex, idx, date, field) {
   ex = effEx(ex, date);
-  const today = recsFor(ex.key, date, ex.gearId);
+  const today = recsFor(ex.key, date, gearIdOf(ex));
   if (today.length) return today[today.length - 1][field];
-  const last = lastSessionFor(ex.key, date, ex.gearId);
+  const last = lastSessionFor(ex.key, date, gearIdOf(ex));
   if (last) {
     const same = last.sets.find(s => s.setIndex === idx);
     if (same) return same[field];
@@ -3027,10 +3132,11 @@ function loadHint(spec, fromW, toW) {
   return '插销' + (toW > fromW ? '加 ' : '减 ') + fmtKg(d) + ' kg';
 }
 // 平台期：取该动作各次训练第一组重量，看距离上次创重量新高已隔多少次训练
-function sessionsWithFirstWeight(exKey, beforeDate) {
-  const dates = [...new Set(state.records.filter(r => r.exKey === exKey && r.date < beforeDate && segMatches(r, exKey)).map(r => r.date))].sort();
+function sessionsWithFirstWeight(exKey, beforeDate, gearId) {
+  const recs = histRecsFor(exKey, gearId);
+  const dates = [...new Set(recs.filter(r => r.date < beforeDate).map(r => r.date))].sort();
   return dates.map(d => {
-    const s = recsFor(exKey, d);
+    const s = recs.filter(r => r.date === d).sort((a, b) => (Number(a.setIndex) || 0) - (Number(b.setIndex) || 0));
     return { date: d, w: s.length ? (Number(s[0].weight) || 0) : 0 };
   });
 }
@@ -3041,10 +3147,11 @@ function daysBetween(a, b) {
 /* 每次训练的最佳单组 e1RM。平台期必须用它判断，不能只看第一组重量：
    双进阶的正常节奏是「先加次数、再加重量」，只看重量会把加次数的那几周
    误判成停滞（60 kg 从 6 次练到 10 次，重量没变，但 e1RM 72 → 80 kg）。 */
-function sessionsWithBestE1RM(exKey, beforeDate) {
-  const dates = [...new Set(state.records.filter(r => r.exKey === exKey && r.date < beforeDate && segMatches(r, exKey)).map(r => r.date))].sort();
+function sessionsWithBestE1RM(exKey, beforeDate, gearId) {
+  const recs = histRecsFor(exKey, gearId);
+  const dates = [...new Set(recs.filter(r => r.date < beforeDate).map(r => r.date))].sort();
   return dates.map(d => {
-    const s = recsFor(exKey, d);
+    const s = recs.filter(r => r.date === d).sort((a, b) => (Number(a.setIndex) || 0) - (Number(b.setIndex) || 0));
     let e1 = 0;
     s.forEach(function (r) {
       const w = Number(r.weight) || 0, rp = Number(r.reps) || 0;
@@ -3054,7 +3161,9 @@ function sessionsWithBestE1RM(exKey, beforeDate) {
   }).filter(x => x.e1rm > 0);
 }
 function plateauInfo(ex, date) {
-  const sess = sessionsWithBestE1RM(ex.key, date);
+  if (!ex) return null;
+  const gid = gearIdOf(effEx(ex, date) || ex);
+  const sess = sessionsWithBestE1RM(ex.key, date, gid);
   if (sess.length < 4) return null;
   let best = sess[0].e1rm, lastPR = 0;
   for (let i = 1; i < sess.length; i++) {
@@ -3068,8 +3177,8 @@ function plateauInfo(ex, date) {
 }
 function progression(ex, date) {
   ex = effEx(ex, date);
-  const today = recsFor(ex.key, date, ex.gearId);
-  const last = lastSessionFor(ex.key, date, ex.gearId);
+  const today = recsFor(ex.key, date, gearIdOf(ex));
+  const last = lastSessionFor(ex.key, date, gearIdOf(ex));
   const base = today.length ? today : (last ? last.sets : null);
   if (!base || !base.length) return { level: 'neutral', text: '首次记录：选一个能留 1—2 次余力的重量，先摸清起点' };
   // 双进阶触发：看第一组（最重组）。第一组次数到上限且还有余力（RIR≥1，非咬牙力竭）即可加重，不要求所有组都达标
@@ -3155,7 +3264,7 @@ function progression(ex, date) {
 /* ================= 暖身组 / 趋势 / 个人最佳 ================= */
 function warmupSets(ex) {
   ex = effEx(ex);
-  const last = lastSessionFor(ex.key, ui.today);
+  const last = lastSessionFor(ex.key, ui.today, gearIdOf(ex));
   const w0 = (last && last.sets[0] && Number(last.sets[0].weight)) ? Number(last.sets[0].weight)
     : (Number(guessFor(ex, 1, ui.today, 'weight')) || 0);
   if (w0 <= 0) return null; // 自重 / 无重量记录
@@ -3172,16 +3281,17 @@ function warmupHTML(ex) {
   return '<div class="wu-line"><span class="wu-name">' + esc(ex.name) + '</span>' +
     '<span class="wu-seq">暖身组 ' + ws.map(function (s) { return fmtKg(s.weight) + ' kg×' + s.reps; }).join(' → ') + '</span></div>';
 }
-function exTrendSessions(exKey, beforeDate) {
-  const dates = [...new Set(state.records.filter(function (r) { return r.exKey === exKey && r.date < beforeDate && segMatches(r, exKey); }).map(function (r) { return r.date; }))].sort();
+function exTrendSessions(exKey, beforeDate, gearId) {
+  const recs = histRecsFor(exKey, gearId);
+  const dates = [...new Set(recs.filter(function (r) { return r.date < beforeDate; }).map(function (r) { return r.date; }))].sort();
   return dates.slice(-12).map(function (d) {
-    const s = recsFor(exKey, d);
+    const s = recs.filter(function (r) { return r.date === d; }).sort(function (a, b) { return (Number(a.setIndex) || 0) - (Number(b.setIndex) || 0); });
     const w = s.length ? (Number(s[0].weight) || 0) : 0;
     return { date: d, w: w };
   }).filter(function (x) { return x.w > 0; });
 }
 function trendSVG(ex) {
-  const sess = exTrendSessions(ex.key, ui.today);
+  const sess = exTrendSessions(ex.key, ui.today, gearIdOf(effEx(ex, ui.today)));
   if (sess.length < 3) return '';
   const W = 280, H = 76, pad = 14;
   const vals = sess.map(function (x) { return x.w; });
@@ -3218,7 +3328,8 @@ function est1RM(weight, reps) {
 /* 个人最佳 = 最佳组（按 e1RM 选）。v54 之前按「最大重量」选且同重量取先出现的组，
    42×11 会顶掉 42×13，个人最佳显示的其实是那天的第一组。 */
 function bestSetFor(exKey) {
-  const recs = state.records.filter(r => r.exKey === exKey && segMatches(r, exKey));
+  const ex = effEx(findEx(exKey));
+  const recs = histRecsFor(exKey, gearIdOf(ex));
   if (!recs.length) return null;
   let best = null;
   recs.forEach(function (r) {
@@ -3269,7 +3380,7 @@ function prScore(r) {
 }
 function prSlot(weight) { return Math.round((Number(weight) || 0) * 2) / 2; }
 function prBaseline(exKey, beforeDate, gearId) {
-  const hist = state.records.filter(r => r.exKey === exKey && r.date < beforeDate && segMatches(r, exKey, gearId));
+  const hist = histRecsFor(exKey, gearId).filter(r => r.date < beforeDate);
   let bestE = 0, maxW = 0;
   const repsAt = {};
   hist.forEach(function (r) {
@@ -3314,7 +3425,7 @@ function prEventsForDate(date) {
   const out = [];
   Object.keys(by).forEach(function (k) {
     const ex = findEx(k);
-    const gid = ex ? ((effEx(ex, date) || {}).gearId || '') : '';
+    const gid = ex ? gearIdOf(effEx(ex, date) || ex) : '';
     const list = by[k].filter(function (r) { return segMatches(r, k, gid); });
     if (!list.length) return;
     let rep = list[0];
@@ -3459,7 +3570,7 @@ function closeMore() {
    现在只让 SW 检查更新 + 带时间戳重载（保留 sharecode 参数）绕开两层缓存；
    新版本由 SW 自身的 activate 正常淘汰旧 Cache，无需前端强删。
    重载前先写一份独立安全快照，即便极端情况下数据异常也能从「备份」页一键恢复。 */
-const APP_VERSION = 'v61';
+const APP_VERSION = 'v66';
 function appRefreshURL(base) {
   const src = base || (typeof window !== 'undefined' && window.location ? window.location.href : '');
   try {
@@ -3605,7 +3716,7 @@ function todayProgress() {
     const ex = findEx(k);
     return n + (ex ? setCount(ex, ui.today) : 0);
   }, 0);
-  const sDone = state.records.filter(r => r.date === ui.today && sKeys.indexOf(r.exKey) >= 0).length;
+  const sDone = sKeys.reduce(function (n, k) { return n + recsFor(k, ui.today, slotGearId(k, ui.today)).length; }, 0);
   const cDone = cKeys.filter(k => (state.cardio[cardioKey(k, ui.today)] || {}).done).length;
   const total = sTotal + cKeys.length, done = sDone + cDone;
   return {
@@ -3823,7 +3934,7 @@ function pendingSetCount(ex) {
 /* 渐进负荷给的是「下次开练前」的建议重量。本次已经有完成组时不能再一键改写剩余组，
    否则一次训练里前后组重量不一致，会把容量 / PR / 趋势都记歪。 */
 function canFillSuggested(exKey) {
-  return !recsFor(exKey, ui.today).length;
+  return !recsFor(exKey, ui.today, slotGearId(exKey, ui.today)).length;
 }
 function applySuggestedWeight(exKey) {
   const base = findEx(exKey);
@@ -3883,8 +3994,8 @@ function cardHTML(ex, i) {
   const custom = !!(state.overrides && state.overrides[ex.key]);
   const base = findEx(ex.key);
   const swapped = !!ex.gearId;
-  const last = lastSessionFor(ex.key, ui.today, ex.gearId);
-  const lastText = last ? '上次 ' + dateLabel(last.date) + '：' + last.sets.map(s => s.weight + '×' + s.reps).join(' / ') : '暂无历史记录，今天建立起点';
+  const last = lastSessionFor(ex.key, ui.today, gearIdOf(ex));
+  const lastText = last ? '\u4e0a\u6b21 ' + dateLabel(last.date) + (last.cross ? '\uff08' + weekdayCnOf(last.date) + '\uff09' : '') + '\uff1a' + last.sets.map(s => s.weight + '\u00d7' + s.reps).join(' / ') : '\u6682\u65e0\u5386\u53f2\u8bb0\u5f55\uff0c\u4eca\u5929\u5efa\u7acb\u8d77\u70b9';
   const pg = progression(ex, ui.today);
   const rows = [];
   for (let n = 1; n <= setCount(ex, ui.today); n++) rows.push(setRowHTML(ex, n));
@@ -3905,7 +4016,7 @@ function cardHTML(ex, i) {
       (function () { const rm = oneRMFor(ex.key); return rm ? ' · 估 1RM ≈ ' + rm + ' kg（理论最大值）' : ''; })() + '</div>' +
     (swapped ? '<div class="gearline">⇄ 原 ' + esc(ex.baseName || (base ? base.name : '')) + ' → ' + esc(ex.gearName || '') +
       '（' + esc(ex.gearPattern || '') + '）' + (ex.gearNote ? '<br><span>' + esc(ex.gearNote) + '</span>' : '') +
-      (ex.rotated ? '<br><span class="rot-tip">本周期轮换：这台器械第一次上，重量按当天手感重新摸，别照搬原器械的数字；练完它会记进这台器械自己的历史。</span>' : '') +
+      (ex.rotated && !last ? '<br><span class="rot-tip">本周期轮换：这台器械第一次上，重量按当天手感重新摸，别照搬原器械的数字；练完它会记进这台器械自己的历史。</span>' : '') +
       '</div>' : '') +
     '<div class="cue">' + esc(ex.cue) + '</div>' +
     '<div class="noteline">备注<input class="exnote" data-exnote="' + ex.key + '" placeholder="私人提示，如：左肩下沉" value="' + esc((state.notes && state.notes[ex.key]) || '') + '"></div>' +
@@ -3951,7 +4062,8 @@ function todayHTML() {
    按当前查看日（默认即真实今天）的真实日期存到 state.typeOverride。 */
 function typeSwitchHTML(p) {
   const ds = p.w >= 0 ? todayStr(weekDates()[p.w]) : null;
-  const cur = ds ? (state.typeOverride && state.typeOverride[ds]) : null;
+  let cur = ds ? (state.typeOverride && state.typeOverride[ds]) : null;
+  if (cur && !overrideValid(cur)) cur = null;
   const btns = DAYS.filter(d => !d.rest).map(d =>
     '<button type="button" class="type-btn' + (cur === d.key ? ' on' : '') + '" data-act="settype" data-day="' + esc(ui.day) + '" data-type="' + d.key + '" title="' + esc(d.name) + '">' + esc(d.short) + '</button>'
   ).join('');
@@ -4149,7 +4261,7 @@ function reportWeekStatsHTML(dates, recs, card, label) {
   const prs = [];
   Object.keys(byEx).forEach(function (k) {
     const ex = findEx(k);
-    const gid = ex ? ((effEx(ex, s0) || {}).gearId || '') : '';
+    const gid = ex ? gearIdOf(effEx(ex, s0) || ex) : '';
     const list = byEx[k].filter(r => segMatches(r, k, gid));
     if (!list.length) return;
     let rep = list[0];
@@ -4512,8 +4624,9 @@ function advisorHTML() {
     const rs = state.records.filter(r => r.exKey === e.key).sort((a, b) => a.date < b.date ? -1 : 1);
     if (rs.length < 4) return;
     const recent = rs.slice(-4);
-    const avgRir = lastSessionRir(e.key, ui.today);
-    const last = lastSessionFor(e.key, ui.today);
+    const sgid = slotGearId(e.key, ui.today);
+    const avgRir = lastSessionRir(e.key, ui.today, sgid);
+    const last = lastSessionFor(e.key, ui.today, sgid);
     if (last && last.sets.length) {
       const fs = last.sets[0];
       const fsRir = (fs.rir === undefined || fs.rir === null || fs.rir === '') ? null
@@ -4576,7 +4689,7 @@ function staleExercises(weeks) {
   weeks = Number(weeks) || (state.settings && state.settings.staleWeeks) || 4;
   const cutoff = weeks * 7;
   return EX.filter(function (e) {
-    const last = lastSessionFor(e.key, ui.today);
+    const last = lastSessionFor(e.key, ui.today, slotGearId(e.key, ui.today));
     if (!last) return false;
     return daysBetween(last.date, ui.today) > cutoff;
   });
@@ -4586,7 +4699,7 @@ function staleHTML() {
   if (!list.length) return '';
   return '<div class="section-title">动作荒废提醒</div><div class="stale-box">这些动作已超过 4 周没练，建议近期安排补练：' +
     '<div class="stale-list">' + list.map(function (e) {
-      const l = lastSessionFor(e.key, ui.today);
+      const l = lastSessionFor(e.key, ui.today, slotGearId(e.key, ui.today));
       return '<span class="stale-item">' + esc(e.name) + ' <i>最后 ' + esc(l.date) + '</i></span>';
     }).join('') + '</div></div>';
 }
@@ -5736,6 +5849,7 @@ function applyCardioSwap(slotKey, gearId) {
 function applySwapToStrength(slotKey, gearId) {
   const g = gearById(gearId);
   if (!g) return;
+  clearSlotDrafts(slotKey);
   state.slotModes[slotKey] = { type: 'strength', gearId: g.id };
   save(); closeModal(); render();
   toast('已换成力量：' + g.name + ' · 改记重量 / 次数');
@@ -5801,7 +5915,7 @@ function exportCardioCSV() {
     const r = state.cardio[k];
     /* 旧记录里的坡度/阻力不丢：没填功率时并到备注末尾，距离一律不导出 */
     const legacy = (!r.powerAvg && r.load) ? '（旧参数：' + (r.metricLabel || '参数') + ' ' + r.load + '）' : '';
-    rows.push([r.date, dayName(r.day), r.slotKey, r.name, r.targetMin, r.minutes,
+    rows.push([r.date, exportedDayName(r.date, r.day), r.slotKey, r.name, r.targetMin, r.minutes,
       r.powerAvg || '', r.cadence || '', r.hrAvg, r.hrMax, z[0], z[1],
       pz ? pz[0] : '', pz ? pz[1] : '', r.rpe, r.done ? '☑' : '☐', (r.note || '') + legacy]);
   });
@@ -5973,6 +6087,13 @@ function applySwap(exKey, gearId) {
   const g = gearById(gearId);
   const base = findEx(exKey);
   if (!g || !base) return;
+  const oldGid = gearIdOf(effEx(base, ui.today));
+  let oldToday = 0;
+  if (oldGid !== g.id) {
+    /* v65：换器械就清掉未完成的草稿；今天已在旧器械上记完的组保留在旧器械名下 */
+    oldToday = state.records.filter(r => r.date === ui.today && r.exKey === exKey && !segMatches(r, exKey, g.id)).length;
+    clearSlotDrafts(exKey);
+  }
   syncSlotMode(exKey, 'strength', g.id);
   const o = state.overrides[exKey] || {};
   const userChangedRest = o.restSec !== undefined && o.restSec !== base.restSec;
@@ -5987,7 +6108,7 @@ function applySwap(exKey, gearId) {
     baseName: o.baseName || base.name,
   });
   save(); closeModal(); render();
-  toast('已换成 ' + g.name + ' · 组次与 RIR 不变');
+  toast('已换成 ' + g.name + ' · 组次与 RIR 不变' + (oldToday ? '（今天旧器械的 ' + oldToday + ' 组保留在原器械名下）' : ''));
 }
 /* 已在跨类型形态的位置再换器械时，保持形态只换 gearId；
    反向选回另一类器械时才清掉覆盖，回到该位置的默认形态。 */
@@ -5999,6 +6120,7 @@ function syncSlotMode(key, wantedType, gearId) {
 }
 function applySwapToCardio(exKey, cardioGearId) {
   const g = cardioGearById(cardioGearId);
+  clearSlotDrafts(exKey);
   state.slotModes[exKey] = { type: 'cardio', gearId: g.id };
   save(); closeModal(); render();
   toast('已换成有氧：' + g.name + ' · 改记时长 / 功率 / 心率 / 踏频');
@@ -6006,6 +6128,7 @@ function applySwapToCardio(exKey, cardioGearId) {
 function resetEx(exKey) {
   if (state.overrides) delete state.overrides[exKey];
   if (state.slotModes) delete state.slotModes[exKey];
+  clearSlotDrafts(exKey);
   save(); closeModal(); render();
   toast('已恢复默认动作');
 }
@@ -6448,7 +6571,7 @@ function coachLocalHTML(kind, id) {
     if (!base) return '<div class="form-tip">暂无该动作的本机数据。</div>';
     const ex = effEx(base);
     rows.push('计划：' + ex.target + ' · RIR ' + ex.rir + ' · 组间 ' + restLabel(restSeconds(ex)));
-    const last = lastSessionFor(ex.key, ui.today);
+    const last = lastSessionFor(ex.key, ui.today, gearIdOf(ex));
     if (last && last.sets.length) rows.push('上次 ' + dateLabel(last.date) + ' 第一组 ' + fmtKg(last.sets[0].weight) + ' kg × ' + last.sets[0].reps + ' 次');
     else rows.push('上次：暂无历史记录，今天建立起点');
     rows.push('渐进负荷：' + progression(ex, ui.today).text);
@@ -6484,7 +6607,7 @@ function coachContext(kind, id) {
       const ex = effEx(base);
       body += '动作：' + ex.name + '（' + ex.kind + ' · ' + (ex.pattern || '通用') + '）\n';
       body += '计划：' + ex.target + '，RIR ' + ex.rir + '，组间 ' + restLabel(restSeconds(ex)) + '\n';
-      const last = lastSessionFor(ex.key, ui.today);
+      const last = lastSessionFor(ex.key, ui.today, gearIdOf(ex));
       if (last && last.sets.length) {
         const f = last.sets[0];
         body += '上次（' + last.date + '）第一组：' + fmtKg(f.weight) + ' kg × ' + f.reps + ' 次' + (f.rir !== undefined ? '，RIR ' + f.rir : '') + '\n';
@@ -6845,12 +6968,41 @@ function exportJSON() {
   if (ok) toast('备份已保存，请在弹出的面板中选「存储到文件」');
   return ok;
 }
+/* v66：CSV 的「训练日」按日期取当天实际练的那套（周三跳过→周四顺延练腿、或手动改类型后仍准确），
+   不再用记录里存的星期模板 key —— 否则 2026-11-26 顺延练腿会导出成「恢复日 · 有氧」。 */
+function exportedDayName(dateStr, fallbackKey) {
+  let planName = '';
+  let effKey = '';
+  if (validRecordDate(dateStr)) {
+    const pp = planForDate(dateStr);
+    if (pp && pp.effDay) { planName = pp.effDay.name || ''; effKey = pp.effKey || ''; }
+  }
+  if (!planName) planName = dayName(fallbackKey);
+  /* 之后恢复了自动 / 改过周计划时，计划名可能和当天真正练的动作对不上：
+     当天记录的动作若一个都不属于计划那套、却都属于另一套模板日，就按动作归属命名。 */
+  const recs = (state.records || []).filter(r => r.date === dateStr);
+  if (recs.length && effKey) {
+    const src = planSource((state.settings && state.settings.mode) || 'ppl');
+    const exDay = {};
+    (src.ex || []).forEach(e => { exDay[e.key] = e.day; });
+    const keys = Array.from(new Set(recs.map(r => r.exKey))).filter(k => exDay[k]);
+    const hit = keys.filter(k => exDay[k] === effKey).length;
+    if (keys.length && hit === 0) {
+      const tally = {};
+      keys.forEach(k => { tally[exDay[k]] = (tally[exDay[k]] || 0) + 1; });
+      const best = Object.keys(tally).sort((a, b) => tally[b] - tally[a])[0];
+      const d = (typeof DAYS !== 'undefined' ? DAYS : []).find(x => x.key === best);
+      if (d && d.name) return d.name;
+    }
+  }
+  return planName;
+}
 function exportCSV() {
   const rows = [['日期', '训练日', '动作', '组序', '重量(kg)', '次数', '目标RIR', '实际RIR', '容量(kg·次)', '备注']];
   state.records.slice().sort((a, b) => a.date.localeCompare(b.date) || a.ts - b.ts).forEach(r => {
     const vol = (Number(r.weight) || 0) * (Number(r.reps) || 0);
     const rir = (r.rir !== undefined && r.rir !== null && r.rir !== '') ? (Number(r.rir) >= 5 ? '力竭' : r.rir) : '';
-    rows.push([r.date, dayName(r.day), r.exName, r.setIndex, r.weight, r.reps, r.rirTarget || '', rir, vol, (state.notes && state.notes[r.exKey]) || '']);
+    rows.push([r.date, exportedDayName(r.date, r.day), r.exName, r.setIndex, r.weight, r.reps, r.rirTarget || '', rir, vol, (state.notes && state.notes[r.exKey]) || '']);
   });
   const ok = download(toCSV(rows), 'text/csv;charset=utf-8', '无限进步_' + ui.today + '.csv');
   if (ok) toast('训练表格已保存');
@@ -7229,8 +7381,10 @@ function completeSet(exKey, idx) {
   /* PR 判定统一走 prJudge（e1RM / 最重 / 同重量次数三轨，且只看同一器械的历史）。
      v54 之前直接比「历史最大重量」和「历史最多次数」，11/23 坐姿推胸 50 kg×12 会顶着
      「此前最多 10 次」（那天是 60×10）报次数新纪录，实际 e1RM 退步了。 */
-  const prEv = prJudge(exKey, ui.today, w, r, ex.gearId);
-  state.records = state.records.filter(x => !(x.date === ui.today && x.exKey === exKey && x.setIndex === idx));
+  const prEv = prJudge(exKey, ui.today, w, r, gearIdOf(ex));
+  /* v65：只替换同一台器械的同序号组；今天在旧器械上记的组不被覆盖 */
+  const curGid = gearIdOf(ex);
+  state.records = state.records.filter(x => !(x.date === ui.today && x.exKey === exKey && x.setIndex === idx && segMatches(x, exKey, curGid)));
   state.records.push({
     date: ui.today, day: ui.day, exKey: exKey, exName: ex.name, setIndex: idx,
     weight: w, reps: r, rir: rir, rirTarget: ex.rir,
@@ -7273,7 +7427,9 @@ function completeSet(exKey, idx) {
 function undoSet(exKey, idx) {
   /* 防误触：刚点完「完成」，界面在同位置重渲染出「撤销」，快速连点会误撤刚记的组 */
   if (ui.lastCompleteAt && Date.now() - ui.lastCompleteAt < 800) { toast('刚记录完成，请稍后再撤销'); return; }
-  state.records = state.records.filter(x => !(x.date === ui.today && x.exKey === exKey && x.setIndex === idx));
+  /* v65：只撤当前器械这一组，不误删今天旧器械上的同序号组 */
+  const gid = slotGearId(exKey, ui.today);
+  state.records = state.records.filter(x => !(x.date === ui.today && x.exKey === exKey && x.setIndex === idx && segMatches(x, exKey, gid)));
   save();
   render();
 }

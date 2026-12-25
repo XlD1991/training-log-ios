@@ -1,0 +1,77 @@
+plugins {
+    id 'com.android.application'
+}
+
+def wwwSrc = rootProject.file('../www')
+def bridgeJs = rootProject.file('../Resources/bridge.js')
+def genAssets = layout.buildDirectory.dir('generated/assets').get().asFile
+
+android {
+    namespace 'local.traininglog.android'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'local.traininglog.android'
+        minSdk 24
+        targetSdk 34
+        // 与 ios/Resources/Info.plist 的 CFBundleVersion 保持同一节奏（当前网页版 v66）
+        versionCode 66
+        versionName '1.1.0'
+    }
+
+    signingConfigs {
+        release {
+            storeFile rootProject.file('keystore/traininglog.p12')
+            storePassword 'traininglog-local'
+            keyAlias 'traininglog'
+            keyPassword 'traininglog-local'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            assets.srcDirs += [genAssets]
+        }
+    }
+}
+
+/* 网页资源只保留 ios/www 一份真源：构建前拷进生成的 assets 目录。
+   sw.js 不打包——Android 端不需要 Service Worker，且避免旧缓存盖住新版本。 */
+tasks.register('syncWww', Sync) {
+    into new File(genAssets, 'www')
+    from(wwwSrc) {
+        exclude 'sw.js'
+    }
+}
+
+/* 同一份原生桥脚本（prompt 通道：存储 / 导出 / 网络）由网页注入，双端行为一致 */
+tasks.register('syncBridge', Copy) {
+    into genAssets
+    from(bridgeJs)
+}
+
+/* 不论 AGP 何时注册合并任务，都让资源合并等在这些拷贝之后执行 */
+tasks.configureEach { t ->
+    if (t.name == 'preBuild' || (t.name.startsWith('merge') && t.name.endsWith('Assets'))) {
+        t.dependsOn 'syncWww', 'syncBridge'
+    }
+}
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.11.0'
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'com.squareup.okhttp3:okhttp:3.14.9'
+}

@@ -3,3 +3,10 @@ __pycache__/
 *.pyc
 *.ipa
 .DS_Store
+
+*.p12  binary
+*.jks  binary
+*.apk  binary
+
+android/.gradle/
+android/local.properties

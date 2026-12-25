@@ -538,30 +538,63 @@ select.exf{appearance:auto;padding:8px 10px}
 .session-end{margin-left:auto;height:30px;padding:0 12px;border-radius:8px;background:#3B6FE0;color:#fff;font-size:12px}
 .session b{font-size:15px}
 
-/* ===== ④ 打卡热力图 ===== */
-.streak-row{display:flex;gap:10px}
-.streak{flex:1;text-align:center;background:#F2F6FB;border-radius:10px;padding:10px}
-.streak b{display:block;font-size:26px;color:var(--primary);line-height:1.2}
-.streak span{font-size:12px;color:var(--muted)}
-.hm-tip{font-size:11px;color:var(--muted);line-height:1.5;margin:10px 0 6px}
-.hm-cal{display:flex;gap:5px;margin-top:2px}
-.hm-days{display:flex;flex-direction:column;justify-content:space-between;flex:0 0 14px;font-size:10px;color:var(--muted);padding:16px 0 0}
-.hm-days span{height:11px;line-height:11px}
-.hm-grid{flex:1;min-width:0}
-.hm-months{position:relative;height:16px;margin-left:0}
-.hm-months span{position:absolute;top:0;font-size:10px;color:var(--muted);white-space:nowrap}
-.heatmap{display:flex;gap:3px;overflow-x:auto}
-.hm-week{display:flex;flex-direction:column;gap:3px}
-.hm{width:12px;height:12px;border-radius:3px;background:#EBEEF3;display:block}
-[data-act="hm-day"].hm{cursor:pointer}
-.hm0{background:#EBEEF3}
-.hm1{background:#BFD2F5}
-.hm2{background:#7FA6EE}
-.hm3{background:#3B6FE0}
-.hm-future{background:transparent!important;box-shadow:inset 0 0 0 1px #E3E7ED}
-.hm-legend{display:flex;align-items:center;gap:3px;font-size:11px;color:var(--muted);margin-top:8px}
-.hm-legend .hm{display:inline-block}
-.hm-hint{font-size:11px;color:var(--muted);line-height:1.5;margin-top:5px}
+/* ===== ④ 坚持打卡（v62：连续当主角 + 已训练天数条 + 10 列等宽热力图） ===== */
+.ck-card{padding:16px 16px 13px;border-radius:16px;border:1px solid #E7ECF4;box-shadow:0 1px 2px rgba(22,32,46,.03),0 10px 26px -14px rgba(37,99,235,.16)}
+.ck-top{display:flex;align-items:stretch;gap:14px}
+.ck-main,.ck-side{display:flex;flex-direction:column;min-width:0}
+.ck-main{flex:1.15}
+.ck-side{flex:1}
+.ck-div{width:1px;background:#EDF1F6;margin:2px 0 1px}
+.ck-label{font-size:11px;color:var(--muted);letter-spacing:.2px;line-height:1.4}
+.ck-num{display:flex;align-items:baseline;gap:3px;margin-top:3px}
+.ck-num b{font-size:40px;line-height:1.05;font-weight:800;letter-spacing:-.5px;color:var(--primary);font-variant-numeric:tabular-nums}
+.ck-num span{font-size:13px;font-weight:600;color:var(--primary);opacity:.82}
+.ck-side .ck-num{margin-top:6px}
+.ck-side .ck-num b{font-size:26px;font-weight:750;letter-spacing:-.2px;color:var(--text);line-height:1.05}
+.ck-side .ck-num span{font-size:12px;font-weight:500;color:var(--muted);opacity:1}
+.ck-sub{display:flex;align-items:center;gap:6px;margin-top:auto;padding-top:7px;font-size:10.5px;color:var(--muted);line-height:1.4;white-space:nowrap}
+.ck-sub .num{font-weight:700;color:#3B4A61;font-variant-numeric:tabular-nums}
+/* 本周 7 天小点 */
+.wk-dots{display:inline-flex;gap:4px;align-items:center}
+.wk-dots i{width:6px;height:6px;border-radius:50%;background:#E4E9F1;display:block}
+.wk-dots i.on{background:var(--primary)}
+.wk-dots i.future{background:#fff;box-shadow:inset 0 0 0 1px #D6DEEA}
+.wk-dots i.today{box-shadow:0 0 0 2px rgba(37,99,235,.20)}
+/* 已训练天数条：首次记录 → 今天（含首尾自然日、含休息日） */
+.ck-since{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:12px;padding:9px 12px 9px 13px;border-radius:12px;background:linear-gradient(90deg,#F1F6FF 0%,#F6F9FF 100%);border:1px solid #E3EDFD}
+.ck-since-main{display:flex;align-items:baseline;gap:4px;white-space:nowrap;font-size:12px;font-weight:600;color:#33415A}
+.ck-since-main b{font-size:24px;line-height:1;font-weight:800;letter-spacing:-.3px;color:#1D4ED8;font-variant-numeric:tabular-nums}
+.ck-since-sub{font-size:10.5px;color:#7B879B;line-height:1.5;text-align:right;white-space:nowrap}
+.ck-since-sub b{font-weight:700;color:#4A5A73;font-variant-numeric:tabular-nums}
+.ck-hr{height:1px;background:#EEF2F8;margin:12px 0 11px}
+/* 热力图头部：标题 + 图例一行 */
+.hm-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:7px}
+.hm-title{font-size:12px;font-weight:700;color:#33415A;letter-spacing:.1px}
+.hm-legend{display:flex;align-items:center;gap:4px;font-size:10px;color:#8A94A6}
+.hm-legend .lg{width:9px;height:9px;border-radius:2.5px;display:block}
+.hm-legend .lg.l0{background:#EDF1F7}
+.hm-legend .lg.l1{background:#C9DCFC}
+.hm-legend .lg.l2{background:#7FA8F4}
+.hm-legend .lg.l3{background:var(--primary)}
+.hm-legend em{font-style:normal;margin:0 1px}
+/* 月份行 + 星期列 + 10 列等宽热力格（吃满卡片宽度） */
+.ck-months{display:grid;grid-template-columns:14px 1fr;column-gap:6px;height:16px;margin-bottom:5px}
+.ck-month-labels{display:grid;grid-template-columns:repeat(10,1fr);column-gap:6px;font-size:10px;color:#8A94A6;line-height:1}
+.ck-month-labels span{padding-left:1px;white-space:nowrap}
+.ck-hm-body{display:grid;grid-template-columns:14px 1fr;column-gap:6px}
+.ck-days{display:grid;grid-template-rows:repeat(7,1fr);row-gap:6px;font-size:9.5px;color:#9AA5B5}
+.ck-days span{display:flex;align-items:center;justify-content:center;line-height:1}
+.ck-hm-grid{display:grid;grid-template-columns:repeat(10,1fr);column-gap:6px;row-gap:6px}
+.ck-hm{display:block;aspect-ratio:1/1;border-radius:6px;background:#EDF1F7}
+.ck-hm.l1{background:#C9DCFC}
+.ck-hm.l2{background:#7FA8F4}
+.ck-hm.l3{background:var(--primary)}
+.ck-hm.future{background:#fff;box-shadow:inset 0 0 0 1.5px #DFE6F0}
+.ck-hm.today{box-shadow:0 0 0 2px #fff,0 0 0 4px var(--primary)}
+[data-act="hm-day"].ck-hm{cursor:pointer}
+.hm-note{font-size:10px;color:#8A94A6;line-height:1.6;margin-top:10px}
+.hm-note b{font-weight:600;color:#6B7A90}
+@media (max-width:359px){.ck-card{padding:14px 12px 12px}.ck-since{padding:8px 10px}.ck-since-main b{font-size:22px}.ck-since-sub{font-size:10px}}
 
 /* ===== ⑤ 身体数据 ===== */
 .stat-card svg{display:block}
