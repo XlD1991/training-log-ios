@@ -140,7 +140,7 @@ public class MainActivity extends Activity {
                     if (params != null && params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
                         intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                     }
-                    startActivityForResult(Intent.createChooser(intent, "选择备份文件"), REQ_FILE);
+                    startActivityForResult(intent, REQ_FILE);
                     return true;
                 } catch (Exception e) {
                     fileCallback = null;
